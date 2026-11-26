@@ -5562,8 +5562,12 @@ struct ExactCache {
     tick: u64,
     swept: u64,
     added_bytes: u64,
-    copies: BTreeMap<(u64, u64), (Arc<Shadow>, u64)>,
+    copies: BTreeMap<(u64, u64), (Arc<ExactCopy>, u64)>,
 }
+
+/// One allocation at a time for each address and length. A failed
+/// allocation leaves the entry empty, so the next request can retry.
+type ExactCopy = Mutex<Option<Arc<Shadow>>>;
 
 static EXACT: std::sync::LazyLock<Mutex<ExactCache>> =
     std::sync::LazyLock::new(|| Mutex::new(ExactCache::default()));
@@ -5578,6 +5582,15 @@ fn batch_exact_sweeps() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_EXACT_SWEEP_BATCH"))
 }
 
+/// Let other ranges proceed while an exact copy is made or released.
+fn concurrent_exact_copies() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_EXACT_CONCURRENT") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EXACT_CONCURRENT"))
+}
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -5615,32 +5628,66 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     timing.next("exact buffer cache lookup");
     cache.tick += 1;
     let now = cache.tick;
-    if let Some((shadow, used)) = cache.copies.get_mut(&(address, len)) {
+    let mut retired = Vec::new();
+    let allocation = len.next_multiple_of(256);
+    let copy = if let Some((copy, used)) = cache.copies.get_mut(&(address, len)) {
         *used = now;
+        copy.clone()
+    } else {
+        // A committed buffer can use a full allocation page even when the
+        // requested view is only a few bytes.
+        let reserved = allocation.next_multiple_of(64 << 10);
+        if cache.copies.len() >= MANY
+            && (!batch_exact_sweeps() || now - cache.swept >= SWEEP_INTERVAL || cache.added_bytes + reserved >= SWEEP_BYTES)
+        {
+            timing.next("exact buffer cache sweep");
+            cache.copies.retain(|_, (copy, used)| {
+                if now - *used < LATELY {
+                    return true;
+                }
+                // A lookup outside the cache lock also holds the entry.
+                let Some(exclusive) = Arc::get_mut(copy) else { return true };
+                let shadow = exclusive.get_mut().unwrap_or_else(|e| e.into_inner());
+                if shadow.as_ref().is_some_and(|shadow| {
+                    Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1
+                }) {
+                    return true;
+                }
+                retired.push(copy.clone());
+                false
+            });
+            cache.swept = now;
+            cache.added_bytes = 0;
+        }
+        let copy = Arc::new(ExactCopy::default());
+        cache.copies.insert((address, len), (copy.clone(), now));
+        cache.added_bytes += reserved;
+        copy
+    };
+    let _serial = if concurrent_exact_copies() {
+        drop(cache);
+        None
+    } else {
+        Some(cache)
+    };
+    if !retired.is_empty() {
+        timing.next("exact buffer retired copies");
+        drop(retired);
+    }
+    timing.next("exact buffer range lock");
+    let mut result = copy.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shadow) = &*result {
         shadow.touch();
         return Some(shadow.clone());
     }
-    let allocation = len.next_multiple_of(256);
-    if cache.copies.len() >= MANY
-        && (!batch_exact_sweeps() || now - cache.swept >= SWEEP_INTERVAL || cache.added_bytes + allocation >= SWEEP_BYTES)
-    {
-        timing.next("exact buffer cache sweep");
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        cache.copies.retain(|_, (shadow, used)| {
-            now - *used < LATELY || Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1
-        });
-        cache.swept = now;
-        cache.added_bytes = 0;
-    }
+
     timing.next("exact buffer allocation and mapping");
     let (buffer, data) = host()?.shared_buffer(allocation)?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    cache.copies.insert((address, len), (shadow.clone(), now));
-    cache.added_bytes += allocation;
+    *result = Some(shadow.clone());
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
@@ -5672,6 +5719,30 @@ mod window_tests {
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
         tail_of, window_of,
     };
+
+    #[test]
+    fn concurrent_exact_lookups_share_one_copy() {
+        if super::host().is_none() {
+            return;
+        }
+        let title_bytes = [0u32; 64];
+        let address = title_bytes.as_ptr() as u64;
+        let ready = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let lookups: Vec<_> = (0..8)
+                .map(|_| {
+                    let ready = &ready;
+                    scope.spawn(move || {
+                        ready.wait();
+                        super::exact(address, 256).expect("exact buffer copy")
+                    })
+                })
+                .collect();
+            let mut copies = lookups.into_iter().map(|thread| thread.join().unwrap());
+            let first = copies.next().unwrap();
+            assert!(copies.all(|copy| std::sync::Arc::ptr_eq(&first, &copy)));
+        });
+    }
 
     #[test]
     fn card_limits_scale_with_local_vram_budget() {
