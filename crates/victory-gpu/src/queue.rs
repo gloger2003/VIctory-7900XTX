@@ -871,11 +871,13 @@ extern "system" fn present(
     crate::timeline::title_thread();
     #[cfg(windows)]
     let layered = planes > 1 && crate::console::current() == crate::console::Console::SeriesS;
+    #[cfg(windows)]
+    let layered_in_line = layered && !this.is_null() && behind::layered_present();
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
     if behind::on() {
-        if layered {
+        if layered && !layered_in_line {
             before_sync();
         }
         // Single-plane presents go into the line of what the queues were given.
@@ -940,7 +942,7 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
-    if behind::on() && !this.is_null() && !layered {
+    if behind::on() && !this.is_null() && (!layered || layered_in_line) {
         const COPY_SOURCE: u32 = 0x800;
         let texture = if planes > 0
             // SAFETY: the title passes `planes` plane descriptions.
@@ -964,7 +966,18 @@ extern "system" fn present(
             None
         };
         let resource = texture.as_ref().map_or(0, |t| t.0);
-        behind::present(this, texture.map(|(_, copy, state)| (copy, state)), Shown { frame, resource });
+        let overlay = if layered_in_line && texture.is_some() {
+            // SAFETY: the title supplied at least two plane descriptions.
+            unsafe { overlay_resource(plane_parameters, resource as This) }
+                .and_then(crate::resource::host_copy)
+                .map(|copy| {
+                    let state = if crate::list::thin::wanted() { u32::MAX } else { copy.state.load(Ordering::Relaxed) };
+                    (copy, state)
+                })
+        } else {
+            None
+        };
+        behind::present(this, texture.map(|(_, copy, state)| (copy, state)), overlay, Shown { frame, resource });
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
@@ -986,11 +999,8 @@ extern "system" fn present(
             .map_or(COPY_SOURCE, |(_, before)| before);
         let over = layered
             // SAFETY: the title supplied more than one plane and the first is valid.
-            .then(|| unsafe { &*plane_parameters.add(1) })
-            .filter(|p| p.count != 0 && !p.resources.is_null())
-            // SAFETY: the second plane lists at least one resource.
-            .map(|p| unsafe { *p.resources })
-            .filter(|&id| id != resource)
+            .then(|| unsafe { overlay_resource(plane_parameters, resource) })
+            .flatten()
             .and_then(|id| crate::resource::host_resource(id).map(|texture| (id, texture)))
             .map(|(id, texture)| {
                 const PIXEL_SHADER_RESOURCE: u32 = 0x80;
@@ -1039,13 +1049,32 @@ struct Shown {
     resource: usize,
 }
 
+/// The second plane's first resource, if distinct from the scene.
+/// The caller supplies a valid array of at least two planes.
+#[cfg(windows)]
+unsafe fn overlay_resource(planes: *const Plane, scene: This) -> Option<This> {
+    // SAFETY: the second plane is in the caller's array.
+    let overlay = unsafe { &*planes.add(1) };
+    if overlay.count == 0 || overlay.resources.is_null() {
+        return None;
+    }
+    // SAFETY: the plane lists at least one resource.
+    let resource = unsafe { *overlay.resources };
+    (!resource.is_null() && resource != scene).then_some(resource)
+}
+
 /// Shows `texture`, in host state `state`, in our window.
 #[cfg(windows)]
-fn show(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32, what: Shown) {
+fn show(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    state: u32,
+    overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
+    what: Shown,
+) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present(texture, state, what.frame);
+    let shown = host.present_with_overlay(texture, state, what.frame, overlay);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]

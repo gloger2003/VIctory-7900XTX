@@ -9419,10 +9419,6 @@ impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
     /// shown; else, in diagnostics builds, whether the frame was black.
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_with_overlay(texture, state, frame, None)
-    }
-
     pub(crate) fn present_with_overlay(
         &self,
         texture: &ID3D12Resource,

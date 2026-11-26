@@ -374,6 +374,8 @@ impl<W: Work> Lane<W> {
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
 
+type PresentPlane = (std::sync::Arc<crate::resource::HostTexture>, u32);
+
 /// What the title's queues put in the line.
 enum Job {
     /// The queue waits for the fence (its address) to reach the value.
@@ -392,7 +394,7 @@ enum Job {
     /// A signal of the queue's.
     Signal(usize, u64),
     /// A frame is shown: the texture and the state its lists leave it in.
-    Present(Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>, super::Shown),
+    Present(Option<PresentPlane>, Option<PresentPlane>, super::Shown),
 }
 
 // SAFETY: D3D12 objects are free-threaded; a job is touched by whoever put it
@@ -569,12 +571,15 @@ impl Work for Job {
                     crate::fence::set(fence as This, value);
                 }
             }
-            Job::Present(texture, shown) => {
+            Job::Present(texture, overlay, shown) => {
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
-                    let state = if state == u32::MAX { texture.state.load(Relaxed) } else { state };
-                    super::show(&texture.texture, state, shown);
+                    let resolve = |texture: &crate::resource::HostTexture, state| {
+                        if state == u32::MAX { texture.state.load(Relaxed) } else { state }
+                    };
+                    let overlay = overlay.as_ref().map(|(copy, state)| (&copy.texture, resolve(copy, *state)));
+                    super::show(&texture.texture, resolve(&texture, state), overlay, shown);
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::live::finish(shown.frame);
@@ -811,16 +816,27 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
 }
 
-/// A present on queue `this` of `texture`, in the state the lists recorded so
-/// far leave it in.
-pub(super) fn present(this: This, texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>, shown: super::Shown) {
+/// A present on queue `this`, with both planes in the states the preceding
+/// lists leave them in.
+pub(super) fn present(this: This, texture: Option<PresentPlane>, overlay: Option<PresentPlane>, shown: super::Shown) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
-    LANE.push(this as usize, [Job::Present(texture, shown)]);
+    LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+}
+
+pub(super) fn layered_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ASYNC_LAYERED_PRESENT").is_some_and(|value| value == "1");
+        if on {
+            tracing::info!("Series S multi-plane presents also run on the submit thread");
+        }
+        on
+    })
 }
 
 /// For the frame-rate line.
