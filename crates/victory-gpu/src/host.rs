@@ -8947,6 +8947,7 @@ struct Meter {
     last_present: windows::core::HRESULT,
     since: std::time::Instant,
     frames: u32,
+    present_window: Option<PresentWindow>,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     #[cfg(feature = "diagnostics")]
@@ -8966,6 +8967,7 @@ impl Meter {
             last_present: S_OK,
             since: now,
             frames: 0,
+            present_window: crate::switch::on("VICTORY_PRESENT_WINDOWS").then(PresentWindow::default),
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             #[cfg(feature = "diagnostics")]
@@ -9002,6 +9004,14 @@ impl Meter {
             tracing::warn!(?status, "swap chain did not present the frame");
         }
         self.last_present = status;
+        if let Some(window) = &mut self.present_window {
+            if status == S_OK {
+                window.record(std::time::Instant::now(), crate::draw::drawn());
+            } else {
+                window.last = None;
+                window.intervals.clear();
+            }
+        }
         if status == S_OK {
             self.frame(hwnd, generating);
         }
@@ -9344,6 +9354,43 @@ impl Meter {
                     }
                 });
         });
+    }
+}
+
+/// A window of game presents through the application's own call site,
+/// independent of the FG proxy's DXGI events.
+#[derive(Default)]
+struct PresentWindow {
+    last: Option<std::time::Instant>,
+    draws_at_start: u64,
+    intervals: Vec<f64>,
+}
+
+impl PresentWindow {
+    fn record(&mut self, now: std::time::Instant, drawn: u64) {
+        const SIZE: usize = 120;
+        let Some(previous) = self.last.replace(now) else {
+            self.draws_at_start = drawn;
+            return;
+        };
+        self.intervals.push(now.duration_since(previous).as_secs_f64() * 1000.0);
+        if self.intervals.len() < SIZE {
+            return;
+        }
+        let frames = &mut self.intervals;
+        frames.sort_unstable_by(f64::total_cmp);
+        let mean = frames.iter().sum::<f64>() / SIZE as f64;
+        let median = (frames[SIZE / 2 - 1] + frames[SIZE / 2]) / 2.0;
+        let p95 = frames[(SIZE * 95).div_ceil(100) - 1];
+        let over_100 = SIZE - frames.partition_point(|&ms| ms <= 100.0);
+        let draws = drawn.saturating_sub(self.draws_at_start) as f64 / SIZE as f64;
+        tracing::info!(
+            target: "victory_gpu::present_window",
+            "120 game presents: fps {:.3}, mean {mean:.3} ms, median {median:.3} ms, p95 {p95:.3} ms, {over_100} above 100 ms, {draws:.0} draws/frame",
+            1000.0 / mean.max(f64::EPSILON)
+        );
+        self.draws_at_start = drawn;
+        frames.clear();
     }
 }
 
