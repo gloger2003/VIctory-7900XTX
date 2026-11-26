@@ -38,9 +38,8 @@ const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
-/// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
+/// Updates the spare count once a second using the card's remaining
+/// headroom below 85% of its DXGI budget.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     if crate::gc::eviction_on() {
         room_with_budget(memory, crate::gc::vram_budget_bytes(memory));
@@ -64,10 +63,10 @@ pub(crate) fn room_with_budget(memory: Option<[u64; 4]>, budget_limit: Option<u6
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
-        _ => SPARE,
-    }
+    let Some([budget, used, ..]) = memory.filter(|_| keep) else { return SPARE };
+    let ceiling = (u128::from(budget) * 85 / 100) as u64;
+    let fit = (ceiling.saturating_sub(used) / 2 / BLOCK) as usize;
+    fit.clamp(SPARE, SPARE_KEPT)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -590,9 +589,15 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+        const GIB: u64 = 1 << 30;
+        assert_eq!(spares(Some([24 * GIB, 10 * GIB, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([15_408 << 20, 12 * GIB, 0, 0]), true), 6);
+        assert_eq!(spares(Some([7424 << 20, 5632 << 20, 0, 0]), true), 5);
+        assert_eq!(spares(Some([24 * GIB, 20 * GIB, 0, 0]), true), 3);
+        assert_eq!(spares(Some([100 * GIB, 85 * GIB, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100 * GIB, 95 * GIB, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([0, 0, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([24 * GIB, 2 * GIB, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }
 
