@@ -5557,7 +5557,26 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
 /// bytes), each with the asking that last took it; and the askings so far.
 #[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+#[derive(Default)]
+struct ExactCache {
+    tick: u64,
+    swept: u64,
+    added_bytes: u64,
+    copies: BTreeMap<(u64, u64), (Arc<Shadow>, u64)>,
+}
+
+static EXACT: std::sync::LazyLock<Mutex<ExactCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(ExactCache::default()));
+
+/// Sweep batches of misses while bounding the memory added between sweeps.
+fn batch_exact_sweeps() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_EXACT_SWEEP_BATCH") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EXACT_SWEEP_BATCH"))
+}
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -5583,34 +5602,45 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// idle one stays for.
     const MANY: usize = 256;
     const LATELY: u64 = 512;
+    const SWEEP_INTERVAL: u64 = 64;
+    const SWEEP_BYTES: u64 = 16 << 20;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+    let mut timing = crate::timeline::span("exact buffer cache lock");
+    let mut cache = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    timing.next("exact buffer cache lookup");
+    cache.tick += 1;
+    let now = cache.tick;
+    if let Some((shadow, used)) = cache.copies.get_mut(&(address, len)) {
         *used = now;
         shadow.touch();
         return Some(shadow.clone());
     }
-    if map.len() >= MANY {
+    let allocation = len.next_multiple_of(256);
+    if cache.copies.len() >= MANY
+        && (!batch_exact_sweeps() || now - cache.swept >= SWEEP_INTERVAL || cache.added_bytes + allocation >= SWEEP_BYTES)
+    {
+        timing.next("exact buffer cache sweep");
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+        cache.copies.retain(|_, (shadow, used)| {
+            now - *used < LATELY || Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1
         });
+        cache.swept = now;
+        cache.added_bytes = 0;
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    timing.next("exact buffer allocation and mapping");
+    let (buffer, data) = host()?.shared_buffer(allocation)?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
+    cache.copies.insert((address, len), (shadow.clone(), now));
+    cache.added_bytes += allocation;
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
@@ -5627,7 +5657,7 @@ pub(crate) fn exact_line(frames: f64) {
     if asked == 0 {
         return;
     }
-    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).copies.len();
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
          {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
