@@ -1373,6 +1373,7 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        let mut timing = crate::timeline::span("draw input assembly");
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -1415,6 +1416,7 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
+        timing.next("draw render target states");
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
@@ -1452,7 +1454,9 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
+        let mut timing = crate::timeline::span("draw early textures");
         self.early_textures(list, p, compute);
+        timing.next("draw pipeline state");
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -1510,7 +1514,9 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        timing.end();
         for stage in &p.stages {
+            let mut timing = crate::timeline::span("draw descriptor tables");
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
@@ -1526,6 +1532,7 @@ impl State {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
+            timing.next("draw title memory");
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
@@ -1547,6 +1554,7 @@ impl State {
             } else {
                 None
             };
+            timing.next("draw root constants");
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -1586,6 +1594,7 @@ impl State {
                     }
                 }
             }
+            timing.next("draw root views");
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
