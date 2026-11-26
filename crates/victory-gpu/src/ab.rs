@@ -55,14 +55,19 @@ struct Phase {
     draws: u64,
 }
 
-/// The frames' mean, median and nine tenths.
-fn summary(frames: &mut [f32]) -> (f32, f32, f32) {
+/// The frames' mean, median, p90, p95 and percentage over 100 ms.
+fn summary(frames: &mut [f32]) -> (f32, f32, f32, f32, f32) {
     if frames.is_empty() {
-        return (0.0, 0.0, 0.0);
+        return (0.0, 0.0, 0.0, 0.0, 0.0);
     }
-    let mean = frames.iter().sum::<f32>() / frames.len() as f32;
+    let count = frames.len();
+    let mean = frames.iter().sum::<f32>() / count as f32;
     frames.sort_by(f32::total_cmp);
-    (mean, frames[frames.len() / 2], frames[frames.len() * 9 / 10])
+    let median = (frames[(count - 1) / 2] + frames[count / 2]) * 0.5;
+    let p90 = frames[(count * 90).div_ceil(100) - 1];
+    let p95 = frames[(count * 95).div_ceil(100) - 1];
+    let over_100 = count - frames.partition_point(|&ms| ms <= 100.0);
+    (mean, median, p90, p95, 100.0 * over_100 as f32 / count as f32)
 }
 
 /// The title's present ends on this thread. `change`: called when another
@@ -96,10 +101,10 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     }
     let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;
     let (was, will) = (bits(p.number), bits(number));
-    let (mean, median, most) = summary(&mut p.frames);
+    let (mean, median, p90, p95, over_100) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {p90:.1}, p95 {p95:.1}, {over_100:.1}% over 100 ms, {:.0} draws a frame",
         p.number,
         on.join(" "),
         p.frames.len(),
@@ -124,8 +129,11 @@ mod tests {
         assert!(parse("10").is_none());
         assert!(parse("x,VICTORY_A").is_none());
         assert!(parse("0,VICTORY_A").is_none());
-        assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0));
-        assert_eq!(summary(&mut []), (0.0, 0.0, 0.0));
+        assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0, 30.0, 0.0));
+        assert_eq!(summary(&mut [101.0, 100.0]), (100.5, 100.5, 101.0, 101.0, 50.0));
+        let mut ascending = std::array::from_fn::<_, 20, _>(|i| (i + 1) as f32);
+        assert_eq!(summary(&mut ascending), (10.5, 10.5, 18.0, 19.0, 0.0));
+        assert_eq!(summary(&mut []), (0.0, 0.0, 0.0, 0.0, 0.0));
         assert_eq!(pick("VICTORY_NONE_SUCH"), None);
     }
 }
