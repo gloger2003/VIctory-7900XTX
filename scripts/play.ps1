@@ -4,6 +4,7 @@
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -FsrDirectory AMD FidelityFX SDK's signedbin folder
 # -Fsr720p      select the Series S FSR profile (1280x720 to 1920x1080)
+# -FrameGeneration enable AMD FSR Frame Generation 3 with the PC SDK
 # -Build        target\release for play, target\diag for diagnostics
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -14,6 +15,7 @@ param(
     [string]$FsrDirectory,
     [ValidateRange(0.01, 0.99)][double]$FsrScale = 0.5,
     [switch]$Fsr720p,
+    [switch]$FrameGeneration,
     [ValidateSet('diag', 'release')][string]$Build,
     [hashtable]$More = @{},
     [string]$LiveDirectory,
@@ -21,6 +23,9 @@ param(
 )
 if ($Fsr720p -and (-not $FsrDirectory -or $PSBoundParameters.ContainsKey('FsrScale'))) {
     throw '-Fsr720p requires -FsrDirectory and uses the Series S render scale.'
+}
+if ($FrameGeneration -and -not $FsrDirectory) {
+    throw '-FrameGeneration requires -FsrDirectory.'
 }
 if (-not $Build) {
     $Build = if ($DiagnosticsOverlay -or $LiveDirectory) { 'diag' } else { 'release' }
@@ -46,6 +51,12 @@ if ($FsrDirectory) {
         }
     }
     $settings.VICTORY_FIDELITYFX_DIR = $fsr
+    if ($FrameGeneration) {
+        if (-not (Test-Path -LiteralPath (Join-Path $fsr 'amd_fidelityfx_framegeneration_dx12.dll') -PathType Leaf)) {
+            throw "Missing AMD FidelityFX Frame Generation DLL in $fsr"
+        }
+        $settings.VICTORY_FIDELITYFX_FRAMEGEN = '1'
+    }
     if (-not $Fsr720p) {
         $settings.VICTORY_UPSCALER = '7'
         $settings.VICTORY_FFX_SCALE = $FsrScale.ToString([Globalization.CultureInfo]::InvariantCulture)

@@ -6262,6 +6262,14 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        if let Some(barrier) = self.move_texture(copy, wanted) {
+            // SAFETY: an open list and a live texture.
+            unsafe { self.list.ResourceBarrier(&[barrier]) };
+        }
+    }
+
+    /// Updates the tracked state and returns the transition for a caller's barrier batch.
+    pub(crate) fn move_texture(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> Option<D3D12_RESOURCE_BARRIER> {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -6275,16 +6283,11 @@ impl HostList {
                 (before != wanted).then_some(before)
             }
         };
-        drop(states);
-        if let Some(before) = before {
-            let barrier = transition(
+        before.map(|before| transition(
                 &copy.texture,
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATES(wanted as i32),
-            );
-            // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
-        }
+        ))
     }
 
     /// A use of title texture `resource` about to be recorded, if it is a
@@ -8479,6 +8482,7 @@ struct Presenter {
     format: DXGI_FORMAT,
     copy: HostList,
     present_overlay: Option<Result<crate::present_overlay::Pass, ()>>,
+    framegen: Option<crate::framegen::Presentation>,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
@@ -8543,7 +8547,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, generating: bool) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -8851,6 +8855,9 @@ impl Meter {
         if let Some(fsr) = crate::external::fsr_caption() {
             text.push_str(&fsr);
         }
+        if generating {
+            text.push_str(" | FG 3");
+        }
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -8912,6 +8919,9 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
+            if let Some(fg) = &mut p.framegen {
+                fg.disable(&p.swap_chain);
+            }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -8955,7 +8965,7 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
             // The compositor reuses its descriptors only after the list completes.
-            let slot = if late_free_present() && !read_now && overlay.is_none() {
+            let slot = if late_free_present() && !read_now && overlay.is_none() && p.framegen.is_none() {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -9043,6 +9053,9 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                 ),
             ]);
+            let generated = p.framegen.as_mut().is_some_and(|fg| {
+                fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame)
+            });
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -9070,7 +9083,15 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
-            let _status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let _status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
+            if generated && let Some(fg) = &mut p.framegen {
+                if _status.is_ok() {
+                    fg.presented(&p.swap_chain, frame);
+                } else {
+                    tracing::warn!(?_status, frame, "FidelityFX frame generation: present failed");
+                    fg.disable(&p.swap_chain);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             if crate::live::measure::active() {
                 crate::live::measure::present(
@@ -9088,7 +9109,7 @@ impl Host {
             } else {
                 p.panel.frame(p.meter.line_due());
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, p.framegen.as_ref().is_some_and(|fg| fg.generating()));
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -9124,9 +9145,10 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let (swap_chain, framegen) = match crate::framegen::Presentation::create(&factory, &self.queue, hwnd, &desc) {
+                Some((swap_chain, fg)) => (swap_chain, Some(fg)),
+                None => (factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?, None),
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -9138,6 +9160,7 @@ impl Host {
                 format,
                 copy,
                 present_overlay: None,
+                framegen,
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(hwnd),

@@ -61,6 +61,9 @@ records each title command list immediately so the SDK runs in list order.
 The window title shows the FSR provider and both resolutions after the first
 successful upscale dispatch.
 Add `-Fsr720p` to use the Series S profile for 1280×720 → 1920×1080.
+Add `-FrameGeneration` to use the SDK's Frame Generation 3 with FSR.
+The title bar adds `FG 3` once the generator produces frames. The FPS counter
+continues to count frames rendered by the title.
 
 ### Live renderer diagnostics
 

@@ -165,6 +165,12 @@ pub fn use_host_dir(dir: Option<&Path>) {
             tracing::info!(folder = %dir.display(), versions, "FidelityFX: the host's upscaler serves the title's");
             victory_gpu::external::require_immediate_recording();
             let _ = HOST.set(host);
+            if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
+                match victory_gpu::external::use_frame_generation(dir) {
+                    Ok(dll) => tracing::info!(dll, "FidelityFX frame generation 3 loaded"),
+                    Err(why) => tracing::warn!(%why, "FidelityFX frame generation could not be loaded"),
+                }
+            }
         }
         Err(why) => tracing::warn!(
             folder = %dir.display(),
@@ -341,7 +347,11 @@ extern "C" fn ffxCreateContext(
     let name = (!version.name.is_null())
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
     // SAFETY: the successful call initialized the context supplied by the title.
-    victory_gpu::external::register_fsr(unsafe { *context } as usize, name.as_deref().unwrap_or("?"));
+    let id = unsafe { *context } as usize;
+    victory_gpu::external::register_fsr(id, name.as_deref().unwrap_or("?"));
+    if victory_gpu::external::frame_generation_enabled() {
+        FRAME_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, upscale.flags);
+    }
     tracing::info!(
         provider = name.as_deref().unwrap_or("?"),
         id = format_args!("{:#x}", version.id),
@@ -353,6 +363,9 @@ extern "C" fn ffxCreateContext(
     OK
 }
 
+static FRAME_FLAGS: std::sync::Mutex<std::collections::BTreeMap<usize, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
     let Some(host) = HOST.get() else { return NO_PROVIDER };
     if context.is_null() {
@@ -363,6 +376,9 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     let result = unsafe { (host.destroy)(context, memory) };
     if result == OK {
         victory_gpu::external::unregister_fsr(id);
+        if victory_gpu::external::frame_generation_enabled() {
+            FRAME_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        }
     }
     result
 }
@@ -416,6 +432,8 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // SAFETY: an upscaling, by its type.
     let mut dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
     let list = dispatch.list.cast::<Object>().cast_const();
+    let framegen_sources = victory_gpu::external::frame_generation_enabled()
+        .then(|| [dispatch.resources[1].resource, dispatch.resources[2].resource]);
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
     for r in dispatch
@@ -453,7 +471,31 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             dispatch.output_size
         };
         // SAFETY: the title passed the context for the successful SDK call.
-        victory_gpu::external::note_fsr_dispatch(unsafe { *context } as usize, dispatch.render_size, output);
+        let id = unsafe { *context } as usize;
+        victory_gpu::external::note_fsr_dispatch(id, dispatch.render_size, output);
+        if let Some([depth, motion]) = framegen_sources
+            && let Some(flags) = FRAME_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).get(&id).copied()
+        {
+            let f = f32::from_bits;
+            let motion_and_jitter = dispatch.jitter_and_motion.map(f);
+            let settings = dispatch.settings;
+            victory_gpu::external::frame_generation_inputs(
+                list,
+                depth.cast::<Object>().cast_const(),
+                motion.cast::<Object>().cast_const(),
+                victory_gpu::external::FrameInputs {
+                    render: dispatch.render_size,
+                    jitter: [motion_and_jitter[0], motion_and_jitter[1]],
+                    motion_scale: [motion_and_jitter[2], motion_and_jitter[3]],
+                    frame_time_ms: f(settings[2]),
+                    reset: settings[4] & 0xff != 0,
+                    camera: [f(settings[5]), f(settings[6]), f(settings[7]), f(settings[8])],
+                    flags,
+                    depth_desc: dispatch.resources[1].description,
+                    motion_desc: dispatch.resources[2].description,
+                },
+            );
+        }
     }
     once!(info, result, formats = ?textures.iter().map(|t| {
         // SAFETY: a live texture.
