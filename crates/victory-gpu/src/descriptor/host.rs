@@ -1187,13 +1187,21 @@ fn view_bytes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_BYTES").is_none_or(|v| v != "0"))
 }
 
+/// Bound the extra work of giving an unaligned structured SRV its own
+/// raw-view-compatible copy. The regular UAV path may carry GPU writes.
+fn small_unaligned_structured_srv(offset: u64, len: u64, (stride, raw, format): (u32, bool, u32)) -> bool {
+    format == 0 && !raw && stride != 0 && stride.is_multiple_of(4)
+        && !offset.is_multiple_of(16) && len != 0 && len <= 256 << 10
+}
+
 /// The copy the buffer view of `[start, start + len)` is made on: `shadow`, the one
 /// its buffer has, or one of the view's own bytes ([`off_elements`]).
 fn view_home(
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     start: u64,
     len: u64,
-    (stride, raw, format): (u32, bool, u32),
+    kind @ (stride, raw, format): (u32, bool, u32),
+    srv: bool,
 ) -> std::sync::Arc<crate::shadow::Shadow> {
     let Some(offset) = shadow.offset_in(start).map(|_| shadow.offset(start)) else {
         return shadow;
@@ -1202,7 +1210,12 @@ fn view_home(
         return shadow;
     }
     let element = crate::resource::element(format).map_or(0, |(bytes, _)| bytes);
-    if !off_elements(offset, stride, raw, element) {
+    // VICTORY_STRUCTURED_SRV_BYTES=1 uses the standard D3D12 raw view
+    // instead of relying on an in-place change to the driver's raw twin.
+    static STRUCTURED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let structured = srv && small_unaligned_structured_srv(offset, len, kind)
+        && *STRUCTURED.get_or_init(|| crate::switch::on("VICTORY_STRUCTURED_SRV_BYTES"));
+    if !structured && !off_elements(offset, stride, raw, element) {
         return shadow;
     }
     crate::shadow::exact(start, len).unwrap_or(shadow)
@@ -3360,6 +3373,7 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     if len == 0 {
         return None;
     }
+    let srv = matches!(view, View::Shader(..) | View::Placed(false, ..));
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
@@ -3367,10 +3381,10 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
         && address - base < width.max(1)
         && let Some(shadow) = crate::shadow::find(base, width)
     {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
+        return Some((view_home(shadow, address, len, view_elements(view)?, srv), address, len));
     }
     let shadow = crate::shadow::find(address, len)?;
-    Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+    Some((view_home(shadow, address, len, view_elements(view)?, srv), address, len))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -3530,7 +3544,7 @@ fn buffer_srv(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind, true);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -3646,7 +3660,7 @@ fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind, false);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -4876,6 +4890,49 @@ mod tests {
         assert_eq!(twin_window(none, 1, 3, 24, false, 4096), Some((4, 20, 8)));
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4096), Some((0, 11, 4)));
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4), None);
+    }
+
+    #[test]
+    fn unaligned_structured_srv_binds_the_same_copy_it_refreshes() {
+        use windows::core::Interface;
+
+        const CHILD: &str = "VICTORY_TEST_STRUCTURED_SRV_CHILD";
+        let Some(enabled) = std::env::var_os(CHILD) else {
+            for value in ["0", "1"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "descriptor::host::tests::unaligned_structured_srv_binds_the_same_copy_it_refreshes"])
+                    .env(CHILD, value)
+                    .env("VICTORY_VIEW_BYTES", "1")
+                    .env("VICTORY_VIEW_EXTENT", "1")
+                    .env("VICTORY_STRUCTURED_SRV_BYTES", value)
+                    .status().unwrap();
+                assert!(result.success());
+            }
+            return;
+        };
+        let Some(device) = host() else { return };
+        let Some(at) = staged(false, 0) else { return };
+        let memory = vec![0u64; 16384];
+        let base = memory.as_ptr() as u64;
+        let width = size_of_val(memory.as_slice()) as u64;
+        let resource = [1, 0, 0, 0, width as u32, 0, 1, 65537, 0, 1, 0, 1, 0, 0];
+        let words = [0, 1, 5768, 0, 1, 0, 13000, 8, 0, 0];
+        let mut placed = [0; 16];
+        placed[..10].copy_from_slice(&words);
+        placed[10] = base as u32;
+        placed[11] = (base >> 32) as u32;
+        let view = View::Placed(false, resource, placed);
+        crate::shadow::register(base as usize, base, width);
+        let bound = buffer_srv(base, width, srv_desc(&words), at, None).flatten();
+        let refreshed = buffer_copy(&view);
+        crate::shadow::unregister(base as usize, base);
+        let (shadow, address, length) = refreshed.expect("structured SRV refresh range");
+        assert_eq!((address, length), (base + 8, 104000));
+        let expected = if enabled == "1" { (address, length) } else { (base, width) };
+        assert_eq!(shadow.span(), expected);
+        assert_eq!(bound.unwrap().as_raw(), shadow.buffer.as_raw());
+        // SAFETY: a plain query to the live test device.
+        assert!(unsafe { device.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// What a slot is made as is made beside the heap and copied in whole: the
