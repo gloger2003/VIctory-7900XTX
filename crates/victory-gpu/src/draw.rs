@@ -3358,12 +3358,29 @@ impl State {
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            // Walk the declarations in slot order when making a new table.
+            // A slot with several declarations still uses the first one.
+            let entry_slot = |i: u16| used[usize::from(i)].table_offset_dwords / 8;
+            let ordered = n > 64 || places.len() > 4;
+            if ordered {
+                places.sort_unstable_by_key(|&i| (entry_slot(i), i));
+            }
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || entries().any(|u| u.table_offset_dwords / 8 == k)) {
-                    host.slot_tabled(title + k);
+                if n <= 64 {
+                    for k in 0..n {
+                        host.slot_tabled(title + k);
+                    }
+                } else {
+                    let mut previous = None;
+                    for k in places.iter().copied().map(entry_slot) {
+                        if previous != Some(k) {
+                            host.slot_tabled(title + k);
+                            previous = Some(k);
+                        }
+                    }
                 }
             }
             let list_views = crate::descriptor::host::list_views();
@@ -3374,17 +3391,25 @@ impl State {
             let recording = self.recording;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            let mut entries = places.iter().copied().peekable();
             for k in 0..n {
                 let index = first + k;
+                let declared = if ordered {
+                    while entries.peek().is_some_and(|&i| entry_slot(i) < k) {
+                        entries.next();
+                    }
+                    entries.peek().copied().filter(|&i| entry_slot(i) == k)
+                } else {
+                    places.iter().copied().find(|&i| entry_slot(i) == k)
+                };
+                let used = declared.map(|i| &used[usize::from(i)]);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
-                    let kind = entries()
-                        .find(|u| u.table_offset_dwords / 8 == k)
-                        .map(|u| u.kind)
+                    let kind = used.map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
@@ -3418,7 +3443,6 @@ impl State {
                     }
                     continue;
                 }
-                let used = entries().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
