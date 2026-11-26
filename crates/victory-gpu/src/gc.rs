@@ -357,6 +357,8 @@ impl<B, F: FenceProbe> UploadPoolCore<B, F> {
 
 static UPLOAD_POOL: Mutex<UploadPoolCore<ID3D12Resource, ID3D12Fence>> =
     Mutex::new(UploadPoolCore::new());
+/// Last upload limit from a frame-boundary DXGI budget sample.
+static UPLOAD_LIMIT: AtomicU64 = AtomicU64::new(0);
 static GC_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub(crate) fn pool_on() -> bool {
@@ -405,7 +407,10 @@ pub(crate) fn give_upload_multi(
     if !pool_on() || ptr.is_null() || alloc_size == 0 {
         return;
     }
-    let max_bytes = upload_budget_bytes(crate::host::host().and_then(|h| h.video_memory()));
+    let max_bytes = match UPLOAD_LIMIT.load(Ordering::Relaxed) {
+        0 => upload_budget_bytes(None),
+        bytes => bytes,
+    };
     let frame = crate::frame::current();
     let evicted = {
         let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -458,8 +463,10 @@ pub(crate) fn on_present(host: &Host, frame: u64) {
         ROUTINE_SWEEP_CAP
     };
     let dropped_uploads = if pool {
+        let max_bytes = upload_budget_bytes(video_mem);
+        UPLOAD_LIMIT.store(max_bytes, Ordering::Relaxed);
         let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.sweep(frame, IDLE_FRAMES, upload_budget_bytes(video_mem), upload_cap)
+        pool.sweep(frame, IDLE_FRAMES, max_bytes, upload_cap)
     } else {
         Vec::new()
     };
