@@ -5582,6 +5582,14 @@ fn batch_exact_sweeps() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_EXACT_SWEEP_BATCH"))
 }
 
+/// Maximum exact-view requests between batched sweeps.
+fn exact_sweep_interval() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_EXACT_SWEEP_EVERY").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).clamp(1, 512)
+    })
+}
+
 /// Let other ranges proceed while an exact copy is made or released.
 fn concurrent_exact_copies() -> bool {
     #[cfg(feature = "diagnostics")]
@@ -5612,9 +5620,12 @@ struct ExactBufferPool {
 
 impl ExactBufferPool {
     fn reserve(&mut self, size: u64) -> bool {
-        const LIMIT: u64 = 64 << 20;
+        static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let limit = *LIMIT.get_or_init(|| {
+            std::env::var("VICTORY_EXACT_POOL_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).min(256) << 20
+        });
         let reserved = size.next_multiple_of(64 << 10);
-        if self.bytes + reserved > LIMIT {
+        if self.bytes + reserved > limit {
             return false;
         }
         self.bytes += reserved;
@@ -5701,7 +5712,6 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// idle one stays for.
     const MANY: usize = 256;
     const LATELY: u64 = 512;
-    const SWEEP_INTERVAL: u64 = 64;
     const SWEEP_BYTES: u64 = 16 << 20;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
@@ -5724,7 +5734,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         // requested view is only a few bytes.
         let reserved = allocation.next_multiple_of(64 << 10);
         if cache.copies.len() >= MANY
-            && (!batch_exact_sweeps() || now - cache.swept >= SWEEP_INTERVAL || cache.added_bytes + reserved >= SWEEP_BYTES)
+            && (!batch_exact_sweeps() || now - cache.swept >= exact_sweep_interval() || cache.added_bytes + reserved >= SWEEP_BYTES)
         {
             timing.next("exact buffer cache sweep");
             cache.copies.retain(|_, (copy, used)| {
@@ -5801,9 +5811,14 @@ pub(crate) fn exact_line(frames: f64) {
         return;
     }
     let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).copies.len();
+    let pooled_mb = if recycle_exact_buffers() {
+        EXACT_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).bytes as f64 / (1 << 20) as f64
+    } else {
+        0.0
+    };
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame ({:.1} reused a backing), {kept} kept",
+         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame ({:.1} reused a backing), {kept} kept, {pooled_mb:.1} MiB pending or pooled",
         asked as f64 / frames,
         made as f64 / frames,
         reused as f64 / frames
