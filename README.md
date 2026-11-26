@@ -58,6 +58,9 @@ with the `Kits/FidelityFX/signedbin` folder from [AMD FidelityFX SDK 2.4.0](http
 At 4K output the default `-FsrScale 0.5` renders at 1920×1080. Use
 `-FsrScale 0.6666667` for 2560×1440. FSR is available in the release build and
 records each title command list immediately so the SDK runs in list order.
+The window title shows the FSR provider and both resolutions after the first
+successful upscale dispatch.
+Add `-Fsr720p` to use the Series S profile for 1280×720 → 1920×1080.
 
 ### Live renderer diagnostics
 

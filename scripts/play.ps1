@@ -2,7 +2,8 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -FsrDirectory AMD FidelityFX SDK's signedbin folder for Series X upscaling
+# -FsrDirectory AMD FidelityFX SDK's signedbin folder
+# -Fsr720p      select the Series S FSR profile (1280x720 to 1920x1080)
 # -Build        target\release for play, target\diag for diagnostics
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -12,11 +13,15 @@ param(
     [switch]$RayTracing,
     [string]$FsrDirectory,
     [ValidateRange(0.01, 0.99)][double]$FsrScale = 0.5,
+    [switch]$Fsr720p,
     [ValidateSet('diag', 'release')][string]$Build,
     [hashtable]$More = @{},
     [string]$LiveDirectory,
     [switch]$DiagnosticsOverlay
 )
+if ($Fsr720p -and (-not $FsrDirectory -or $PSBoundParameters.ContainsKey('FsrScale'))) {
+    throw '-Fsr720p requires -FsrDirectory and uses the Series S render scale.'
+}
 if (-not $Build) {
     $Build = if ($DiagnosticsOverlay -or $LiveDirectory) { 'diag' } else { 'release' }
 }
@@ -41,8 +46,10 @@ if ($FsrDirectory) {
         }
     }
     $settings.VICTORY_FIDELITYFX_DIR = $fsr
-    $settings.VICTORY_UPSCALER = '7'
-    $settings.VICTORY_FFX_SCALE = $FsrScale.ToString([Globalization.CultureInfo]::InvariantCulture)
+    if (-not $Fsr720p) {
+        $settings.VICTORY_UPSCALER = '7'
+        $settings.VICTORY_FFX_SCALE = $FsrScale.ToString([Globalization.CultureInfo]::InvariantCulture)
+    }
 }
 if ($LiveDirectory) {
     $settings.VICTORY_LIVE_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LiveDirectory)
@@ -59,4 +66,7 @@ Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-O
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+try {
+    if ($Fsr720p) { & $victory run $Exe --execute --console series-s }
+    else { & $victory run $Exe --execute }
+} finally { Pop-Location }
