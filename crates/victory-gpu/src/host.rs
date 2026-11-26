@@ -1815,13 +1815,65 @@ fn card_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
 }
 
-/// Whether each list of a submission runs and is timed on its own, slow
-/// ones logged with their commands (`VICTORY_GPU_TIMING`, diagnostics
-/// builds; the commands are noted with `VICTORY_D3D12_DRED` on).
+/// Serial timing runs each list on its own. Async timing retains the
+/// normal submissions and reads timestamps after their existing fences.
 #[cfg(feature = "diagnostics")]
-fn timing() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GpuTiming {
+    Off,
+    Serial,
+    Async,
+}
+
+#[cfg(feature = "diagnostics")]
+impl GpuTiming {
+    fn from_switch(value: Option<&std::ffi::OsStr>) -> Self {
+        match value {
+            None => Self::Off,
+            Some(value) if value == "0" => Self::Off,
+            Some(value) if value == "async" => Self::Async,
+            Some(_) => Self::Serial,
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn gpu_timing() -> GpuTiming {
+    static MODE: OnceLock<GpuTiming> = OnceLock::new();
+    *MODE.get_or_init(|| GpuTiming::from_switch(std::env::var_os("VICTORY_GPU_TIMING").as_deref()))
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod gpu_timing_tests {
+    use super::*;
+
+    #[test]
+    fn async_timing_collects_a_completed_flight() {
+        const NAME: &str = "host::gpu_timing_tests::async_timing_collects_a_completed_flight";
+        const CHILD: &str = "VICTORY_TEST_ASYNC_TIMING";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .env("VICTORY_GPU_TIMING", "async")
+                .env("VICTORY_LATE_WAIT", "2")
+                .env("VICTORY_RELAY", "0")
+                .env_remove("VICTORY_D3D12_DRED")
+                .status().unwrap();
+            assert!(result.success());
+            return;
+        }
+        assert!(gpu_timing() == GpuTiming::Async && late() && !dred_on());
+        let host = host().expect("a D3D12 device");
+        let list = host.new_list().unwrap();
+        const OP: &str = "async timing fixture";
+        list.note_op(|| OP.to_owned());
+        list.close();
+        let detached = crate::list::Detached::with_test_state(list, crate::draw::State::default());
+        host.execute_late(vec![detached], vec![0]);
+        settle_now(WHY_SYNC);
+        assert_eq!(crate::copystat::timed_commands(OP), 1);
+    }
 }
 
 /// Names a host object for the device-removed report, which names the
@@ -2501,7 +2553,8 @@ pub(crate) fn late() -> bool {
 fn late_stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| {
-        if std::env::var_os("VICTORY_GPU_TIMING").is_some() {
+        #[cfg(feature = "diagnostics")]
+        if gpu_timing() == GpuTiming::Serial {
             return 0;
         }
         match std::env::var("VICTORY_LATE_WAIT").as_deref() {
@@ -5024,7 +5077,10 @@ impl Host {
     fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
         // SAFETY: a plain query on this queue's fence.
-        release_completed_tables(&mut items, unsafe { self.fence.GetCompletedValue() });
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        release_completed_tables(&mut items, completed);
+        #[cfg(feature = "diagnostics")]
+        self.collect_flight_timings(&items, completed);
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -5156,6 +5212,34 @@ impl Host {
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn collect_flight_timings(&self, items: &[Late], completed: u64) {
+        if gpu_timing() != GpuTiming::Async || completed == u64::MAX {
+            return;
+        }
+        let lists = items.iter().filter_map(|item| match item {
+            Late::Run(flight) if flight.fence <= completed => Some(flight),
+            _ => None,
+        }).flat_map(|flight| {
+            flight.own.iter().map(|own| own.list())
+                .chain(flight.order.iter().map(|&i| flight.lists[i].host()))
+        });
+        self.collect_timings(lists);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn collect_timings<'a>(&self, runs: impl IntoIterator<Item = &'a HostList>) {
+        // SAFETY: a plain query on the queue that executed these lists.
+        let Ok(frequency) = (unsafe { self.queue.GetTimestampFrequency() }) else {
+            return;
+        };
+        for list in runs {
+            for (ms, op) in list.slowest(frequency, usize::MAX) {
+                crate::copystat::command_took(&op, ms);
+            }
+        }
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces
@@ -5530,7 +5614,10 @@ impl Host {
                 }
                 // SAFETY: a plain query. Check the completed value even
                 // when the event could not be registered.
-                release_completed_tables(&mut items, unsafe { self.fence.GetCompletedValue() });
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                release_completed_tables(&mut items, completed);
+                #[cfg(feature = "diagnostics")]
+                self.collect_flight_timings(&items, completed);
                 submitting(3, flights);
                 let copying = std::time::Instant::now();
                 let mut seen = std::collections::HashSet::new();
@@ -5923,7 +6010,7 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if gpu_timing() == GpuTiming::Serial {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
@@ -5970,7 +6057,7 @@ impl Host {
             // of copies in the card's memory, with the last): every
             // command's time on the card goes to the sums by pipeline.
             #[cfg(feature = "diagnostics")]
-            if timing() {
+            if gpu_timing() == GpuTiming::Serial {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
                 for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
@@ -5981,7 +6068,7 @@ impl Host {
             // > 1` was the test): the two 50 ms lists of the gameplay
             // frame, each a submission of its own, printed nothing.
             #[cfg(feature = "diagnostics")]
-            if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
+            if gpu_timing() == GpuTiming::Serial && started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -5993,6 +6080,15 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        #[cfg(feature = "diagnostics")]
+        if gpu_timing() == GpuTiming::Async {
+            // SAFETY: a plain query. The completion check also covers a
+            // submission whose event could not be registered.
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if completed != u64::MAX && completed >= *submitted {
+                self.collect_timings(runs.iter().copied());
+            }
+        }
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -6356,7 +6452,7 @@ impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
-        if !timing() {
+        if gpu_timing() == GpuTiming::Off {
             return None;
         }
         self.stamps
@@ -6404,7 +6500,8 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
         let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
-        let (Some((_, back)), count) = (self.stamps(), notes.len().min(STAMPS as usize - 1)) else {
+        let count = notes.len().min(STAMPS as usize - 1);
+        let Some(Some((_, back))) = self.stamps.get().filter(|_| count != 0) else {
             return Vec::new();
         };
         let mut data = std::ptr::null_mut();
@@ -6424,8 +6521,10 @@ impl HostList {
                 (ticks as f64 * 1e3 / frequency.max(1) as f64, notes[i].0.chars().take(300).collect())
             })
             .collect();
-        times.sort_by(|a, b| b.0.total_cmp(&a.0));
-        times.truncate(n);
+        if n < times.len() {
+            times.sort_by(|a, b| b.0.total_cmp(&a.0));
+            times.truncate(n);
+        }
         times
     }
 
@@ -6441,7 +6540,7 @@ impl HostList {
         self.card_budget_out();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
-        if let Some((heap, back)) = self.stamps() {
+        if let Some(Some((heap, back))) = self.stamps.get() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
@@ -6911,7 +7010,8 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        let dred = dred_on();
+        if !dred && gpu_timing() == GpuTiming::Off {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -6924,12 +7024,14 @@ impl HostList {
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-            let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-            const UNICODE: u32 = 0;
-            // SAFETY: an open list; the marker is copied when recorded.
-            unsafe {
-                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-            };
+            if dred {
+                let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+                const UNICODE: u32 = 0;
+                // SAFETY: an open list; the marker is copied when recorded.
+                unsafe {
+                    self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                };
+            }
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

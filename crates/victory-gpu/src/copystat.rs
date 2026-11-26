@@ -227,6 +227,12 @@ pub(crate) fn command_took(op: &str, ms: f64) {
     e.2 = e.2.max(us);
 }
 
+#[cfg(test)]
+pub(crate) fn timed_commands(op: &str) -> u64 {
+    COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .and_then(|by| by.get(&command_key(op))).map_or(0, |&(count, _, _)| count)
+}
+
 /// What a command's note is summed under: its pipeline (`[compute ...]`,
 /// `[mesh ..., pixel ...]`) with the command's first word, or without a
 /// pipeline its first two words.
