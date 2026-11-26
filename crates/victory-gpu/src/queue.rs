@@ -650,7 +650,9 @@ pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+    _placement: [u8; 0x30],
 }
+const _: () = assert!(size_of::<Plane>() == 0x48);
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -867,11 +869,16 @@ extern "system" fn present(
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
+    #[cfg(windows)]
+    let layered = planes > 1 && crate::console::current() == crate::console::Console::SeriesS;
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
     if behind::on() {
-        // The present goes into the line of what the queues were given.
+        if layered {
+            before_sync();
+        }
+        // Single-plane presents go into the line of what the queues were given.
     } else if crate::host::late() && !crate::host::late_free_present() {
         crate::host::settle_for_present();
         release_held(false);
@@ -933,7 +940,7 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
-    if behind::on() && !this.is_null() {
+    if behind::on() && !this.is_null() && !layered {
         const COPY_SOURCE: u32 = 0x800;
         let texture = if planes > 0
             // SAFETY: the title passes `planes` plane descriptions.
@@ -977,9 +984,29 @@ extern "system" fn present(
         const COPY_SOURCE: u32 = 0x800;
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
-        show(texture, state, Shown { frame, resource: resource as usize });
+        let over = layered
+            // SAFETY: the title supplied more than one plane and the first is valid.
+            .then(|| unsafe { &*plane_parameters.add(1) })
+            .filter(|p| p.count != 0 && !p.resources.is_null())
+            // SAFETY: the second plane lists at least one resource.
+            .map(|p| unsafe { *p.resources })
+            .filter(|&id| id != resource)
+            .and_then(|id| crate::resource::host_resource(id).map(|texture| (id, texture)))
+            .map(|(id, texture)| {
+                const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+                let state = crate::resource::host_transition(id, PIXEL_SHADER_RESOURCE)
+                    .map_or(PIXEL_SHADER_RESOURCE, |(_, before)| before);
+                (id, texture, state)
+            });
+        let shown = host.present_with_overlay(texture, state, frame, over.map(|(_, texture, state)| (texture, state)));
+        if let Some((id, _, state)) = over {
+            crate::resource::host_transition(id, state);
+        }
         crate::resource::host_transition(resource, state);
-        let _ = host;
+        #[cfg(feature = "diagnostics")]
+        blinks(frame, resource, state, shown);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = shown;
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);

@@ -59,6 +59,8 @@ mod pool;
 mod popwatch;
 #[cfg(windows)]
 mod primitive;
+#[cfg(windows)]
+mod present_overlay;
 pub mod query;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]

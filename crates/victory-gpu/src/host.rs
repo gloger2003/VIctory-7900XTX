@@ -8478,6 +8478,7 @@ struct Presenter {
     height: u32,
     format: DXGI_FORMAT,
     copy: HostList,
+    present_overlay: Option<Result<crate::present_overlay::Pass, ()>>,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
@@ -8882,6 +8883,16 @@ impl Host {
     /// as frame `frame` (saved if captures are on). `None` if nothing was
     /// shown; else, in diagnostics builds, whether the frame was black.
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+        self.present_with_overlay(texture, state, frame, None)
+    }
+
+    pub(crate) fn present_with_overlay(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        frame: u64,
+        overlay: Option<(&ID3D12Resource, u32)>,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
@@ -8910,6 +8921,9 @@ impl Host {
             };
             match resized {
                 Ok(()) => {
+                    if p.format != format {
+                        p.present_overlay = None;
+                    }
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
                         width,
@@ -8940,7 +8954,8 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
-            let slot = if late_free_present() && !read_now {
+            // The compositor reuses its descriptors only after the list completes.
+            let slot = if late_free_present() && !read_now && overlay.is_none() {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -8966,16 +8981,56 @@ impl Host {
                 ),
             ]);
             list.CopyResource(&back, texture);
+            let overlay = overlay.and_then(|(plane, before)| {
+                let desc = plane.GetDesc();
+                (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && desc.DepthOrArraySize == 1
+                    && desc.SampleDesc.Count == 1
+                    && (desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0) == 0)
+                    .then_some((plane, before, swap_format(desc.Format)?))
+            });
+            let composited = overlay.is_some_and(|(plane, before, plane_format)| {
+                let pass = p.present_overlay.get_or_insert_with(|| {
+                    crate::present_overlay::Pass::new(&self.device, format).map_err(|error| {
+                        tracing::warn!(%error, "could not create the Series S interface compositor");
+                    })
+                });
+                let Ok(pass) = pass else { return false };
+                let before = D3D12_RESOURCE_STATES(legal_state(plane, before) as i32);
+                let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                let moved = (before.0 & read.0) == 0;
+                let back_target = transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, target);
+                if moved {
+                    list.ResourceBarrier(&[back_target, transition(plane, before, read)]);
+                } else {
+                    list.ResourceBarrier(&[back_target]);
+                }
+                pass.draw(&self.device, list, &back, plane, plane_format, (width, height));
+                let back_read = transition(&back, target, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                if moved {
+                    list.ResourceBarrier(&[back_read, transition(plane, read, before)]);
+                } else {
+                    list.ResourceBarrier(&[back_read]);
+                }
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(target: "victory_gpu::present_overlay", width, height, "Series S interface composited");
+                });
+                true
+            });
+            #[cfg(feature = "diagnostics")]
+            let capture_source = if composited { &back } else { texture };
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
-                .then(|| crate::capture::read_back(&self.device, list, texture))
+                .then(|| crate::capture::read_back(&self.device, list, capture_source))
                 .flatten();
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, capture_source) };
             #[cfg(feature = "diagnostics")]
-            let watched = crate::popwatch::take(&self.device, list, texture);
+            let watched = crate::popwatch::take(&self.device, list, capture_source);
             #[cfg(feature = "diagnostics")]
-            if p.meter.overlay.is_none() {
+            if !composited && p.meter.overlay.is_none() {
                 p.panel.draw(self, copy, &back, (width, height), format);
             }
             #[cfg(not(feature = "diagnostics"))]
@@ -8984,7 +9039,7 @@ impl Host {
                 transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
                 transition(
                     &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    if composited { D3D12_RESOURCE_STATE_COPY_SOURCE } else { D3D12_RESOURCE_STATE_COPY_DEST },
                     D3D12_RESOURCE_STATE_PRESENT,
                 ),
             ]);
@@ -9082,6 +9137,7 @@ impl Host {
                 height,
                 format,
                 copy,
+                present_overlay: None,
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(hwnd),
