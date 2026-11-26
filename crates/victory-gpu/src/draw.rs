@@ -3800,6 +3800,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        let mut timing = crate::timeline::span("indirect pipeline lookup");
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -3852,6 +3853,7 @@ impl State {
             ));
             return false;
         }
+        timing.next("indirect buffer and signature lookup");
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
@@ -3878,6 +3880,7 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        timing.next("indirect batch and window lookup");
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -3916,6 +3919,7 @@ impl State {
         let (bounded, at) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
+                timing.next("indirect deferred argument refresh");
                 // A record a short step after the last window's last one
                 // (the same step as that window's, if it had one): the
                 // title walks the buffer, so the ones that step apart
@@ -3941,6 +3945,7 @@ impl State {
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
                 }
+                timing.next("indirect record bounds");
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0.
@@ -3977,6 +3982,7 @@ impl State {
                 (bounded, 0)
             }
         };
+        timing.next("indirect prepare and bind");
         #[cfg(feature = "diagnostics")]
         let indirect_path = {
             use crate::copystat::C;
@@ -3998,6 +4004,7 @@ impl State {
             why("prepare failed");
             return false;
         }
+        timing.next("indirect host command");
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(indirect_path, 1);
         #[cfg(feature = "diagnostics")]
