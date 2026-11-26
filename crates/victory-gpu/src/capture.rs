@@ -60,7 +60,7 @@ pub(crate) fn listed(n: u64) -> bool {
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     use std::io::Write;
     let frame = crate::queue::presented() + 1;
-    if !listed(frame) {
+    if !listed(frame) && !crate::live::capturing(frame) {
         // Before the world: the last lines are kept, and written out when
         // it starts (`before-world-ops.txt`): what the title drew just
         // before (the title shows a title card there, whose text
@@ -89,7 +89,7 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
         }
         return;
     }
-    let Some(folder) = folder() else {
+    let Some(folder) = crate::live::directory(frame).or_else(folder) else {
         return;
     };
     static FILE: std::sync::Mutex<Option<(u64, u64, std::fs::File)>> = std::sync::Mutex::new(None);
@@ -152,17 +152,18 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    crate::live::capturing(n)
+        || folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    save_as(n, &format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
+fn save_as(frame: u64, name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    let Some(folder) = crate::live::directory(frame).or_else(folder) else { return };
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
     // Filter byte 0 per row, then RGB of every other pixel of every other row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
@@ -363,7 +364,8 @@ fn dump_on() -> bool {
 
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+    let frame = crate::queue::presented() + 1;
+    if resource.is_null() || !(crate::live::targets(frame).is_some() || dump_on() && listed(frame)) {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -376,19 +378,45 @@ pub(crate) fn note_target(resource: crate::object::This) {
 
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
+    use std::fmt::Write;
     use std::sync::atomic::Ordering::Relaxed;
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
+    let filter = crate::live::targets(frame);
+    let live = filter.and_then(|_| crate::live::directory(frame));
+    let mut listing = live.map(|_| String::from("index\tresource\twidth\theight\tformat\tresult\n"));
+    let mut remaining = 8;
+    let mut pixels_left = 20_000_000;
     for (i, (resource, copy)) in targets.iter().enumerate() {
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
-        if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
-            continue;
+        let pixels = d.Width.saturating_mul(u64::from(d.Height));
+        let result = if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            "unsupported dimension or samples".into()
+        } else if filter.is_some_and(|format| format != 0 && d.Format.0 != format) {
+            "format filter".into()
+        } else if live.is_some() && (remaining == 0 || pixels > 4_000_000 || pixels > pixels_left) {
+            "readback budget".into()
+        } else {
+            if live.is_some() {
+                remaining -= 1;
+                pixels_left -= pixels;
+            }
+            // Every submission has run; the dump's list moves it there and back.
+            let state = copy.state.load(Relaxed);
+            dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
+            let name = format!("frame-{frame}-{i:02}-{resource:#x}-{}x{}-f{}.png", d.Width, d.Height, d.Format.0);
+            if live.is_some_and(|path| path.join(&name).is_file()) { name } else { "PNG unavailable".into() }
+        };
+        if let Some(listing) = &mut listing {
+            let _ = writeln!(listing, "{i}\t{resource:#x}\t{}\t{}\t{}\t{result}", d.Width, d.Height, d.Format.0);
         }
-        // Every submission has run; the dump's list moves it there and back.
-        let state = copy.state.load(Relaxed);
-        dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
+    }
+    if let Some((path, listing)) = live.zip(listing)
+        && let Err(error) = std::fs::write(path.join(format!("frame-{frame}-targets.tsv")), listing)
+    {
+        tracing::warn!(%error, frame, "could not save the target inventory");
     }
 }
 
@@ -467,7 +495,7 @@ fn dump_one(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
             );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            save_as(frame, &name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
         }

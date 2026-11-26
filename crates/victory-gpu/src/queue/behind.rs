@@ -576,6 +576,8 @@ impl Work for Job {
                     let state = if state == u32::MAX { texture.state.load(Relaxed) } else { state };
                     super::show(&texture.texture, state, shown);
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::live::finish(shown.frame);
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }

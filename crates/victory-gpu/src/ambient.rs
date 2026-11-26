@@ -93,6 +93,10 @@ fn parse(set: &str) -> Set {
 }
 
 fn set() -> Set {
+    #[cfg(feature = "diagnostics")]
+    if let Some(level) = crate::live::ambient() {
+        return if level > 0.0 { Set::Estimate(level) } else { Set::Off };
+    }
     static SET: OnceLock<Set> = OnceLock::new();
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }

@@ -887,6 +887,14 @@ extern "system" fn present(
     if !behind::on() {
         release_held(forces());
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        let ending = presented().saturating_add(1);
+        if crate::live::capturing(ending) {
+            before_sync();
+        }
+        crate::live::boundary(ending.saturating_add(1));
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -919,7 +927,7 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
-        if crate::capture::listed(frame) {
+        if crate::capture::listed(frame) || crate::live::targets(frame).is_some() {
             before_sync();
             crate::capture::dump_targets(frame);
         }
@@ -977,7 +985,10 @@ extern "system" fn present(
     let _ = (planes, plane_parameters);
     called.end();
     #[cfg(all(windows, feature = "diagnostics"))]
-    frame_ends();
+    {
+        crate::live::finish(frame);
+        frame_ends();
+    }
     S_OK
 }
 

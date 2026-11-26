@@ -48,6 +48,9 @@ fn asked() -> &'static [(f64, f64)] {
 
 /// Whether frames are watched now.
 pub(crate) fn on() -> bool {
+    if crate::live::watching() {
+        return true;
+    }
     let asked = asked();
     if asked.is_empty() {
         return false;
@@ -304,7 +307,7 @@ fn save(p: &mut Picture) {
         return;
     }
     p.saved = true;
-    if let Some(folder) = folder() {
+    if let Some(folder) = folder().or_else(crate::live::watch_directory) {
         let png = crate::capture::png(WIDE as u32, HIGH as u32, &p.rgb);
         let _ = std::fs::write(folder.join(format!("{:07}-f{}.png", p.ms, p.frame)), png);
     }
