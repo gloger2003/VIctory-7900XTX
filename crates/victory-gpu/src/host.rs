@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -8704,6 +8704,7 @@ struct Presenter {
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
+    last_present: windows::core::HRESULT,
     since: std::time::Instant,
     frames: u32,
     #[cfg(feature = "diagnostics")]
@@ -8722,6 +8723,7 @@ impl Meter {
     fn new(_hwnd: HWND) -> Self {
         let now = std::time::Instant::now();
         Meter {
+            last_present: S_OK,
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
@@ -8754,7 +8756,17 @@ impl Meter {
         std::array::from_fn(|i| self.measurement_totals[i] + pending[i])
     }
 
-    /// Counts a presented frame.
+    /// Counts a game frame once DXGI accepts its present.
+    fn record_present(&mut self, hwnd: HWND, status: windows::core::HRESULT, generating: bool) {
+        if status != S_OK && status != self.last_present {
+            tracing::warn!(?status, "swap chain did not present the frame");
+        }
+        self.last_present = status;
+        if status == S_OK {
+            self.frame(hwnd, generating);
+        }
+    }
+
     fn frame(&mut self, hwnd: HWND, generating: bool) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
@@ -9093,6 +9105,27 @@ impl Meter {
     }
 }
 
+#[cfg(test)]
+mod present_status_tests {
+    use super::{HWND, Meter, S_OK};
+    use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, E_FAIL};
+
+    #[test]
+    fn the_meter_counts_successful_presents_across_a_failure() {
+        let hwnd = HWND::default();
+        let mut meter = Meter::new(hwnd);
+        meter.record_present(hwnd, S_OK, true);
+        meter.record_present(hwnd, DXGI_STATUS_OCCLUDED, true);
+        meter.record_present(hwnd, E_FAIL, false);
+        meter.record_present(hwnd, E_FAIL, false);
+        assert_eq!(meter.frames, 1);
+        assert_eq!(meter.last_present, E_FAIL);
+        meter.record_present(hwnd, S_OK, false);
+        assert_eq!(meter.frames, 2);
+        assert_eq!(meter.last_present, S_OK);
+    }
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
@@ -9291,12 +9324,12 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
-            let _status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
+            let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
             if generated && let Some(fg) = &mut p.framegen {
-                if _status.is_ok() {
+                if status.is_ok() {
                     fg.presented(&p.swap_chain, frame);
                 } else {
-                    tracing::warn!(?_status, frame, "FidelityFX frame generation: present failed");
+                    tracing::warn!(?status, frame, "FidelityFX frame generation: present failed");
                     fg.disable(&p.swap_chain);
                 }
             }
@@ -9305,7 +9338,7 @@ impl Host {
                 crate::live::measure::present(
                     frame,
                     std::time::Instant::now(),
-                    _status == windows::Win32::Foundation::S_OK,
+                    status == S_OK,
                     read_now || crate::popwatch::on(),
                     p.meter.measurement_counters(),
                 );
@@ -9313,11 +9346,11 @@ impl Host {
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             if let Some(overlay) = &mut p.meter.overlay {
-                overlay.frame(frame, crate::frame::current(), _status.0, began.elapsed().as_secs_f64() * 1000.0);
-            } else {
+                overlay.frame(frame, crate::frame::current(), status, began.elapsed().as_secs_f64() * 1000.0);
+            } else if status == S_OK {
                 p.panel.frame(p.meter.line_due());
             }
-            p.meter.frame(p.hwnd, p.framegen.as_ref().is_some_and(|fg| fg.generating()));
+            p.meter.record_present(p.hwnd, status, p.framegen.as_ref().is_some_and(|fg| fg.generating()));
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

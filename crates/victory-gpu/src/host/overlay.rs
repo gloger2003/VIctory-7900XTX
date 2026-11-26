@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::{HRESULT, PCWSTR, w};
 
 const MARGIN: i32 = 8;
 const BOTTOM_HEIGHT: i32 = 50;
@@ -188,7 +188,7 @@ impl Overlay {
         self.view.visible.load(Ordering::Relaxed)
     }
 
-    pub(super) fn frame(&mut self, frame: u64, token: u64, status: i32, dxgi_ms: f64) {
+    pub(super) fn frame(&mut self, frame: u64, token: u64, status: HRESULT, dxgi_ms: f64) {
         if super::panel::pressed() {
             let was_visible = self.view.visible.fetch_xor(true, Ordering::Relaxed);
             if was_visible {
@@ -203,7 +203,7 @@ impl Overlay {
         }
         let now = Instant::now();
         let mut data = self.data.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(previous) = data.last_present.replace(now) {
+        if status == S_OK && let Some(previous) = data.last_present.replace(now) {
             if data.intervals.len() == HISTORY {
                 data.intervals.pop_front();
             }
@@ -212,7 +212,7 @@ impl Overlay {
         }
         data.identity = [
             format!("Frame {frame}   Token {token}"),
-            format!("DXGI {dxgi_ms:.2} ms   {:#010x}", status as u32),
+            format!("DXGI {dxgi_ms:.2} ms   {:#010x}", status.0 as u32),
         ];
     }
 
