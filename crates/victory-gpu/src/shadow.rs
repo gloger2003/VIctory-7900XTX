@@ -5611,6 +5611,21 @@ fn recycle_exact_buffers() -> bool {
 
 type ExactBacking = (ID3D12Resource, usize);
 
+const EXACT_POOL_PAGE: u64 = 64 << 10;
+const EXACT_POOL_MAX: u64 = 256 << 10;
+
+/// Small exact copies already reserve whole allocation pages. With
+/// `VICTORY_EXACT_POOL_PAGES=1`, copies whose widths occupy the same number
+/// of pages can share backings as view sizes change between scenes.
+fn exact_backing_size(view_width: u64) -> u64 {
+    static PAGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if view_width <= EXACT_POOL_MAX && *PAGES.get_or_init(|| crate::switch::on("VICTORY_EXACT_POOL_PAGES")) {
+        view_width.next_multiple_of(EXACT_POOL_PAGE)
+    } else {
+        view_width
+    }
+}
+
 #[derive(Default)]
 struct ExactBufferPool {
     /// Charged for both completed buffers and those awaiting retirement.
@@ -5624,7 +5639,7 @@ impl ExactBufferPool {
         let limit = *LIMIT.get_or_init(|| {
             std::env::var("VICTORY_EXACT_POOL_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).min(256) << 20
         });
-        let reserved = size.next_multiple_of(64 << 10);
+        let reserved = size.next_multiple_of(EXACT_POOL_PAGE);
         if self.bytes + reserved > limit {
             return false;
         }
@@ -5649,14 +5664,13 @@ impl Drop for ReturnExactBuffers {
 }
 
 fn retire_exact_buffers(retired: Vec<Arc<ExactCopy>>) {
-    const MOST: u64 = 256 << 10;
     let candidates: Vec<_> = retired
         .into_iter()
         .filter_map(|copy| {
             let shadow = Arc::try_unwrap(copy).ok()?.into_inner().unwrap_or_else(|e| e.into_inner())?;
             let shadow = Arc::try_unwrap(shadow).ok()?;
-            let size = shadow.len.next_multiple_of(256);
-            (size <= MOST && crate::host::references(&shadow.buffer) == 1)
+            let size = exact_backing_size(shadow.len.next_multiple_of(256));
+            (size <= EXACT_POOL_MAX && crate::host::references(&shadow.buffer) == 1)
                 .then(|| (size, (shadow.buffer.clone(), shadow.data as usize)))
         })
         .collect();
@@ -5678,7 +5692,7 @@ fn take_exact_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         if ready.is_empty() {
             pool.ready.remove(&size);
         }
-        pool.bytes -= size.next_multiple_of(64 << 10);
+        pool.bytes -= size.next_multiple_of(EXACT_POOL_PAGE);
         entry
     };
     let data = data as *mut u8;
@@ -5725,14 +5739,15 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     cache.tick += 1;
     let now = cache.tick;
     let mut retired = Vec::new();
-    let allocation = len.next_multiple_of(256);
+    let view_width = len.next_multiple_of(256);
+    let allocation = exact_backing_size(view_width);
     let copy = if let Some((copy, used)) = cache.copies.get_mut(&(address, len)) {
         *used = now;
         copy.clone()
     } else {
         // A committed buffer can use a full allocation page even when the
         // requested view is only a few bytes.
-        let reserved = allocation.next_multiple_of(64 << 10);
+        let reserved = allocation.next_multiple_of(EXACT_POOL_PAGE);
         if cache.copies.len() >= MANY
             && (!batch_exact_sweeps() || now - cache.swept >= exact_sweep_interval() || cache.added_bytes + reserved >= SWEEP_BYTES)
         {
@@ -5792,7 +5807,11 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let mut shadow = Shadow::new(buffer, data, gpu, address, len);
+    // Descriptor validation, including raw twins, uses the original view
+    // width even when the recycled D3D12 resource has a larger allocation.
+    shadow.width = std::sync::OnceLock::from(view_width);
+    let shadow = Arc::new(shadow);
     *result = Some(shadow.clone());
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -5875,6 +5894,30 @@ mod window_tests {
         assert_eq!(reused, data);
         // SAFETY: this thread exclusively owns the returned mapping.
         assert!(unsafe { std::slice::from_raw_parts(reused, SIZE as usize) }.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    #[ignore = "wants VICTORY_EXACT_RECYCLE=1 VICTORY_EXACT_POOL_PAGES=1 VICTORY_BURY_LAG=0 and a process of its own"]
+    fn exact_views_of_different_widths_reuse_one_page_after_retirement() {
+        assert!(super::host().is_some(), "a host device is required");
+        let title = [0u32; 512];
+        let address = title.as_ptr() as u64;
+        let original = super::exact(address, 300).expect("original view");
+        assert_eq!(original.width(), 512);
+        // SAFETY: a live resource.
+        assert_eq!(unsafe { original.buffer.GetDesc() }.Width, 64 << 10);
+        let gpu = original.gpu;
+        // SAFETY: no other view or list uses the new buffer.
+        unsafe { std::ptr::write_bytes(original.data, 0xab, 64 << 10) };
+        let retired = super::EXACT.lock().unwrap().copies.remove(&(address, 300)).unwrap().0;
+        drop(original);
+        super::retire_exact_buffers(vec![retired]);
+        let replacement = super::exact(address + 512, 700).expect("replacement view");
+        assert_eq!(replacement.width(), 768);
+        assert_eq!(replacement.gpu, gpu);
+        // SAFETY: no other view or list uses the returned backing.
+        let bytes = unsafe { std::slice::from_raw_parts(replacement.data, 64 << 10) };
+        assert!(bytes.iter().all(|&byte| byte == 0));
     }
 
     #[test]
