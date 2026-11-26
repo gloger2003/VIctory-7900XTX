@@ -10,18 +10,13 @@ use windows::Win32::Graphics::Direct3D12::{
 use crate::object::Object;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-static RECORD_IMMEDIATELY: AtomicBool = AtomicBool::new(false);
-
-/// Select direct recording before the title creates command lists. External
-/// commands must follow the title calls that precede them on the same list.
-pub fn require_immediate_recording() {
-    RECORD_IMMEDIATELY.store(true, Ordering::Relaxed);
-}
-
-pub(crate) fn requires_immediate_recording() -> bool {
-    RECORD_IMMEDIATELY.load(Ordering::Relaxed)
+fn recording_list(list: *const Object) -> *const Object {
+    if list.is_null() || crate::list::host_list(list).is_some() {
+        list
+    } else {
+        crate::list::thin::flush_for_external(list)
+    }
 }
 
 #[derive(Default)]
@@ -103,7 +98,7 @@ pub fn host_texture(
     resource: *const Object,
     state: u32,
 ) -> Option<(ID3D12Resource, u32)> {
-    let host = crate::list::host_list(list)?;
+    let host = crate::list::host_list(recording_list(list))?;
     let texture = crate::resource::host_resource(resource)?.clone();
     crate::list::ensure_state(host, resource, state);
     let state = crate::host::legal_state(&texture, state);
@@ -128,7 +123,7 @@ pub fn record_noted<R>(
     f: impl FnOnce(&ID3D12GraphicsCommandList) -> R,
 ) -> Option<R> {
     let mut out = None;
-    crate::list::with_state(list, |host, state| {
+    crate::list::with_state(recording_list(list), |host, state| {
         #[cfg(feature = "diagnostics")]
         host.note_op(|| _note.to_owned());
         out = Some(f(&host.list));
@@ -176,7 +171,7 @@ pub fn frame_generation_inputs(list: *const Object, depth: *const Object, motion
         return;
     }
     let (Some(host), Some(depth), Some(motion)) = (
-        crate::list::host_list(list),
+        crate::list::host_list(recording_list(list)),
         crate::resource::host_copy(depth),
         crate::resource::host_copy(motion),
     ) else {

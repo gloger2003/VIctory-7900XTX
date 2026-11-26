@@ -43,9 +43,6 @@ const CHUNK: usize = 1024;
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
 pub(crate) fn on() -> bool {
-    if crate::external::requires_immediate_recording() {
-        return false;
-    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         wanted() && crate::host::host().is_some() && crate::queue::line_on() && {
@@ -57,9 +54,6 @@ pub(crate) fn on() -> bool {
 
 /// Whether it is asked for.
 pub(crate) fn wanted() -> bool {
-    if crate::external::requires_immediate_recording() {
-        return false;
-    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1"))
 }
@@ -200,6 +194,8 @@ struct Inner {
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
+    /// The recording thread needs the open host list for an external SDK call.
+    external_waiting: bool,
     /// The list of ours (0: none yet).
     back: usize,
     /// That list was closed by the stream.
@@ -241,6 +237,9 @@ impl Recording {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    if inner.external_waiting {
+                        self.moved.notify_all();
+                    }
                     return;
                 };
                 if inner.back == 0 {
@@ -370,6 +369,30 @@ fn front<'a>(this: This) -> &'a mut Front {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time.
     unsafe { &mut (*this.cast_mut().cast::<List>()).thin }
+}
+
+/// An external SDK needs an open host list now. Translate the prefix before
+/// handing it over. The same title thread records the SDK work and appends
+/// later chunks, so the worker cannot touch the host list during that call.
+pub(crate) fn flush_for_external(this: This) -> This {
+    let front = front(this);
+    if front.closed || front.submitted {
+        return std::ptr::null();
+    }
+    front.hand_over();
+    let Some(recording) = &front.recording else {
+        return std::ptr::null();
+    };
+    let mut inner = held(&recording.inner);
+    if inner.scheduled {
+        let _waiting = crate::timeline::span("external work: waiting for list translation");
+        inner.external_waiting = true;
+        while inner.scheduled {
+            inner = recording.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+        inner.external_waiting = false;
+    }
+    inner.back as This
 }
 
 /// An argument as a word.
@@ -864,6 +887,23 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_THIN=1 and a process of its own"]
+    fn external_work_can_record_before_a_thin_list_is_closed() {
+        assert!(on(), "THIN must be active");
+        let mut list = super::super::boxed(0, std::ptr::null(), true);
+        list.thin.begin(0, std::ptr::null());
+        let this: This = std::ptr::from_mut(&mut *list).cast_const().cast();
+        assert!(crate::external::record(this, |_| ()).is_some());
+        let recording = list.thin.recording.clone().unwrap();
+        assert!(!recording.done());
+        assert!(!recording.back().is_null());
+        list.thin.close();
+        recording.wait();
+        assert!(recording.done());
+        assert!(crate::external::record(this, |_| ()).is_none());
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.

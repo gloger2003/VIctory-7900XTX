@@ -163,7 +163,6 @@ pub fn use_host_dir(dir: Option<&Path>) {
     match load(dir) {
         Ok((host, versions)) => {
             tracing::info!(folder = %dir.display(), versions, "FidelityFX: the host's upscaler serves the title's");
-            victory_gpu::external::require_immediate_recording();
             let _ = HOST.set(host);
             if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
                 match victory_gpu::external::use_frame_generation(dir) {
