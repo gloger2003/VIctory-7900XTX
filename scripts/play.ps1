@@ -1,6 +1,7 @@
 # Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
+# -Performance  RX 7800 XT tuning tested with -Fsr720p -FrameGeneration
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -FsrDirectory AMD FidelityFX SDK's signedbin folder
 # -Fsr720p      select the Series S FSR profile (1280x720 to 1920x1080)
@@ -11,6 +12,7 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
+    [switch]$Performance,
     [switch]$RayTracing,
     [string]$FsrDirectory,
     [ValidateRange(0.01, 0.99)][double]$FsrScale = 0.5,
@@ -37,10 +39,20 @@ $settings = @{
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_SKIP_PIPELINES = 'none'
 }
 if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'light' }
-if ($Safe) {
+if ($Safe -or $Performance) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+}
+if ($Performance) {
+    $settings += @{
+        VICTORY_THIN = '0'; VICTORY_ASYNC_SUBMIT = '1'; VICTORY_ASYNC_LAYERED_PRESENT = '1'; VICTORY_JOIN_PARTS = '8'
+        VICTORY_ALIAS_CAST = '1'; VICTORY_STRUCTURED_SRV_BYTES = '1'; VICTORY_PLACED_ORDER = '0'
+        VICTORY_CARD_GATHER = '1'; VICTORY_CARD_BUFFERS_MIN_KB = '256'; VICTORY_STREAM_REFRESH = '1'
+        VICTORY_EXACT_SWEEP_BATCH = '1'; VICTORY_EXACT_SWEEP_EVERY = '256'; VICTORY_EXACT_CONCURRENT = '1'
+        VICTORY_EXACT_RECYCLE = '1'; VICTORY_EXACT_POOL_MB = '128'; VICTORY_EXACT_POOL_PAGES = '1'
+        VICTORY_UPLOAD_POOL = '0'; VICTORY_GC = '0'; VICTORY_PRESENT_WINDOWS = '1'
+    }
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($FsrDirectory) {
