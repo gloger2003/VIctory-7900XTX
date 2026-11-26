@@ -3119,14 +3119,20 @@ impl State {
             return;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
+        self.prepare_table_view(list, handle, Some(u.kind));
+    }
+
+    fn prepare_table_view(&self, list: &HostList, handle: u64, kind: Option<ResourceType>) {
         let Some(heap) = self.heap_of(handle) else {
             return;
         };
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+        if let Some(view) = host.mirror(index, handle, true)
+            && let Some(kind) = kind.or_else(|| view_kind(&view))
+        {
+            readable(list, kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -3134,6 +3140,17 @@ impl State {
                 host.slot_tabled(index);
             }
         }
+    }
+
+    fn indexed_table_entry(&self, index: &RootIndexedView, compute: bool) -> u32 {
+        let constant = self.user_value(
+            compute,
+            index.constant_slot,
+            RootType::Constants,
+            index.constant_dword,
+        );
+        // Match the shader's i32 byte addition and conversion to a view index.
+        index.byte_offset.wrapping_add(constant << index.shift) / 32
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -3182,10 +3199,48 @@ impl State {
                 fresh.push(u.slot);
             }
         }
+        for index in indexed {
+            let slot = index.table_slot;
+            if fresh.contains(&slot) {
+                continue;
+            }
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            let Some(heap) = self.heap_of(table) else { continue };
+            let entry = self.indexed_table_entry(index, compute);
+            let Some(handle) = table.checked_add(u64::from(entry) * 32) else { continue };
+            let (Some(host), Some(selected)) = (heap.host(), heap.index(handle)) else { continue };
+            if heap.samplers() {
+                continue;
+            }
+            if selected >= host.count() {
+                fresh.push(slot);
+            }
+        }
         fresh.sort_unstable();
         for u in used.iter().filter(tables) {
             if !fresh.contains(&u.slot) {
                 self.table_entry(list, u, compute);
+            }
+        }
+        // Indexed views also occur in ordinary title tables. The shader's
+        // metadata names the root constant, not the slot selected this draw.
+        for index in indexed.iter().filter(|index| !fresh.contains(&index.table_slot)) {
+            let slot = index.table_slot;
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            let Some(heap) = self.heap_of(table) else { continue };
+            let entry = self.indexed_table_entry(index, compute);
+            if used.iter().filter(tables).any(|u| u.slot == slot && u.table_offset_dwords / 8 == entry) {
+                continue;
+            }
+            if !heap.samplers()
+                && let Some(handle) = table.checked_add(u64::from(entry) * 32)
+                && heap.index(handle).is_some()
+            {
+                self.prepare_table_view(list, handle, None);
             }
         }
         let mut made = Few::default();
@@ -3211,16 +3266,7 @@ impl State {
             let mut selected: Vec<u32> = indexed
                 .iter()
                 .filter(|index| index.table_slot == slot)
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
+                .map(|index| self.indexed_table_entry(index, compute))
                 .collect();
             selected.sort_unstable();
             selected.dedup();
@@ -4046,7 +4092,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 
 /// A few things, up to `N` of them without memory of the heap: what a draw's
 /// tables are gone through with, some six lists a stage.
-struct Few<T, const N: usize> {
+pub(crate) struct Few<T, const N: usize> {
     few: [T; N],
     len: usize,
     /// All of them, if they are more.

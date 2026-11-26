@@ -1588,6 +1588,43 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn root_constant_selects_a_view_in_an_ordinary_table() {
+        let Some(device) = crate::host::host() else { return };
+        let null = std::ptr::null();
+        let mut h = null;
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 8, flags: SHADER_VISIBLE, nodes: 0 };
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let heap = heap(h);
+        let host = heap.host().unwrap();
+        let allocation = [0u64; 64];
+        let address = allocation.as_ptr() as u64;
+        let resource = [1, 0, 0, 0, 512, 0, 1, 65537, 0, 1, 0, 1, 0, 0];
+        let mut srv = [0u32; 16];
+        srv[..10].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 8, 0, 1, 0]);
+        srv[10] = address as u32;
+        srv[11] = (address >> 32) as u32;
+        create_placed_srv(null, &resource, &srv, heap.start + 3 * 32);
+        crate::shadow::register(address as usize, address, 512);
+        assert!(host.shows_none(3));
+
+        let list = device.new_list().unwrap();
+        let mut draw = crate::draw::State::default();
+        draw.set_heaps(&[h]);
+        draw.set_table(false, 0, heap.start);
+        draw.set_constants(false, 1, &[2], 0);
+        let indexed = victory_shader::resource::RootIndexedView {
+            table_slot: 0, constant_slot: 1, constant_dword: 0, byte_offset: 32, shift: 5,
+        };
+        let _ = draw.tables(&list, &[], &[indexed], false);
+        assert!(host.made(3));
+        assert!(host.shows_none(2));
+        drop(list);
+        crate::shadow::unregister(address as usize, address);
+        object::release(h);
+    }
+
     #[test]
     fn heaps_hold_count_descriptors_from_their_start() {
         let null = std::ptr::null();
