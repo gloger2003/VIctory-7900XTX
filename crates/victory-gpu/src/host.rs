@@ -706,14 +706,16 @@ fn card_clock_watch(clock: &'static CardClock) {
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
-    let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+fn card_clock_line(frames: f64, ms: f64) -> u64 {
+    let clock = CARD_CLOCK_US.each_ref().map(|counter| counter.swap(0, Ordering::Relaxed));
+    let [idle, behind, stood] = clock.map(|us| us as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+    clock[0]
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -8495,6 +8497,8 @@ struct Meter {
     copy_stats_frames: u64,
     #[cfg(feature = "diagnostics")]
     overlay: Option<overlay::Overlay>,
+    #[cfg(feature = "diagnostics")]
+    measurement_totals: crate::live::measure::Counters,
     drawn: u64,
     logged: std::time::Instant,
     /// The caption the window had, once read.
@@ -8511,6 +8515,8 @@ impl Meter {
             copy_stats_frames: 0,
             #[cfg(feature = "diagnostics")]
             overlay: overlay::Overlay::start(_hwnd),
+            #[cfg(feature = "diagnostics")]
+            measurement_totals: [0; 9],
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
@@ -8521,6 +8527,18 @@ impl Meter {
     #[cfg(feature = "diagnostics")]
     fn line_due(&self) -> bool {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn measurement_counters(&self) -> crate::live::measure::Counters {
+        let load = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
+        let pending = [
+            crate::draw::drawn(), crate::draw::dropped_now(),
+            load(&PREPARING[0]), load(&PREPARING[1]),
+            load(&COPY_BACK[0]), load(&COPY_BACK[1]),
+            load(&CARD_CLOCK_US[0]), load(&SUBMISSION_US[0]), load(&SUBMISSION_US[1]),
+        ];
+        std::array::from_fn(|i| self.measurement_totals[i] + pending[i])
     }
 
     /// Counts a presented frame.
@@ -8545,17 +8563,19 @@ impl Meter {
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
-        });
+        let submit = SUBMISSION_US.each_ref().map(|counter| counter.swap(0, Ordering::Relaxed));
+        let [cpu, gpu] = submit.map(|us| us as f64 / 1000.0 / frames);
+        let preparing = PREPARING.each_ref().map(|counter| counter.swap(0, Ordering::Relaxed));
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
+            preparing[i] as f64 / scale / frames
         });
+        let landed = COPY_BACK.each_ref().map(|counter| counter.swap(0, Ordering::Relaxed));
         let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
+            landed[i] as f64 / [1e3, 1e6][i] / frames
         });
-        let dropped = crate::draw::take_dropped() as f64 / frames;
+        let dropped_count = crate::draw::take_dropped();
+        let dropped = dropped_count as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -8610,7 +8630,14 @@ impl Meter {
                 },
             );
         }
-        card_clock_line(frames, ms);
+        let _idle_us = card_clock_line(frames, ms);
+        #[cfg(feature = "diagnostics")]
+        for (total, value) in self.measurement_totals.iter_mut().zip([
+            0, dropped_count, preparing[0], preparing[1],
+            landed[0], landed[1], _idle_us, submit[0], submit[1],
+        ]) {
+            *total += value;
+        }
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
@@ -8986,6 +9013,16 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
             let _status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            #[cfg(feature = "diagnostics")]
+            if crate::live::measure::active() {
+                crate::live::measure::present(
+                    frame,
+                    std::time::Instant::now(),
+                    _status == windows::Win32::Foundation::S_OK,
+                    read_now || crate::popwatch::on(),
+                    p.meter.measurement_counters(),
+                );
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             if let Some(overlay) = &mut p.meter.overlay {

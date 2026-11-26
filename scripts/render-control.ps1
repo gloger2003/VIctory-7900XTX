@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory, Position=0)][string]$Directory,
     [Parameter(Mandatory, Position=1)]
-    [ValidateSet('status','capture','targets','ambient','texture-ms','watch','reset')]
+    [ValidateSet('status','capture','targets','ambient','texture-ms','watch','measure','reset')]
     [string]$Command,
     [Parameter(Position=2)][string]$Value,
     [ValidateRange(1,600)][int]$TimeoutSeconds = 90

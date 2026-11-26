@@ -71,6 +71,7 @@ fresh directory for each run. Send commands from another PowerShell window.
 ```
 
 `capture` saves the presented image and recorded operations from one frame.
+.\scripts\render-control.ps1 $live measure -TimeoutSeconds 300
 `targets` also saves up to eight intermediate targets and a TSV inventory,
 optionally limiting the images to a DXGI format. `watch` runs the fork's frame-to-frame image comparison for 1–30
 seconds and saves neighbouring images around abrupt changes. Use a stationary
@@ -80,6 +81,11 @@ kept outside FPS measurements.
 `ambient` takes a value from 0 to 1 or `default`. `texture-ms` takes a value
 from 1 to 250 or `default` and changes the regular texture staging time budget.
 `reset` restores launch settings and stops a watch started from the bridge.
+
+Run `measure` in the game scene after warming up. It returns summary statistics
+and a TSV with 120 intervals between consecutive successful DXGI presents,
+plus draw, copy, readback and queue-idle deltas. The measurement stops if a
+capture overlaps or DXGI rejects a present. `reset` cancels an active window.
 
 ### Shader and pipeline warm-up
 

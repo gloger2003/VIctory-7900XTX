@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
+pub(crate) mod measure;
+
 #[derive(Debug, PartialEq)]
 enum Command {
     Status,
@@ -15,6 +17,7 @@ enum Command {
     Ambient(Option<f32>),
     Texture(Option<u64>),
     Watch(Option<u64>),
+    Measure,
     Reset,
 }
 
@@ -29,6 +32,7 @@ fn parse(input: &str) -> Result<Command, &'static str> {
         (Some("status"), None) => Ok(Command::Status),
         (Some("reset"), None) => Ok(Command::Reset),
         (Some("capture"), None) => Ok(Command::Capture),
+        (Some("measure"), None) => Ok(Command::Measure),
         (Some("targets"), None) => Ok(Command::Targets(0)),
         (Some("targets"), Some(value)) => value.strip_prefix("format-")
             .and_then(|n| n.parse::<i32>().ok()).filter(|&n| n > 0)
@@ -60,6 +64,7 @@ struct Reply {
     frame: u64,
     ok: bool,
     message: String,
+    report: Option<measure::Report>,
 }
 
 static CONTROL: OnceLock<Option<Control>> = OnceLock::new();
@@ -112,10 +117,11 @@ fn status() -> String {
     let ambient = ambient().map_or_else(|| "default".into(), |v| v.to_string());
     let texture = texture_ms().map_or_else(|| "default".into(), |v| v.to_string());
     format!(
-        "ambient={ambient} texture-ms={texture} substitute-light={} rt-builder={} async-submit={} capture-frame={} watch={}",
+        "ambient={ambient} texture-ms={texture} substitute-light={} rt-builder={} async-submit={} capture-frame={} watch={} measuring={}",
         crate::ambient::on(), crate::pipeline::builder_runs(), crate::queue::line_on(),
         FRAME.load(Ordering::Acquire),
         watching(),
+        measure::active(),
     )
 }
 
@@ -155,7 +161,17 @@ fn start() -> Option<Control> {
     std::thread::Builder::new().name("victory-live".into()).spawn(move || {
         let _lock = lock;
         loop {
-            for answer in receive.try_iter() {
+            for mut answer in receive.try_iter() {
+                if let Some(report) = answer.report.take() {
+                    match report.save(&path, &answer.id) {
+                        Ok(message) => answer.message = message,
+                        Err(error) => {
+                            tracing::warn!(%error, "could not publish frame measurement");
+                            answer.ok = false;
+                            answer.message = "measurement could not be saved".into();
+                        }
+                    }
+                }
                 reply(&path, &answer.id, answer.frame, answer.ok, &answer.message);
             }
             if let Ok(entries) = fs::read_dir(&path) {
@@ -199,7 +215,14 @@ pub(crate) fn boundary(next: u64) {
     let Some(control) = CONTROL.get_or_init(start) else { return };
     let requests = control.requests.lock().unwrap_or_else(|e| e.into_inner());
     for (id, command) in requests.try_iter().take(16) {
+        if measure::active() && command != Command::Reset {
+            let _ = control.replies.send(Reply {
+                id, frame: next - 1, ok: false, message: "measurement in progress".into(), report: None,
+            });
+            continue;
+        }
         let mut ok = true;
+        let mut failure = "capture already pending";
         match command {
             Command::Capture | Command::Targets(_) => {
                 let mut active = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
@@ -215,6 +238,17 @@ pub(crate) fn boundary(next: u64) {
                 }
                 ok = false;
             }
+            Command::Measure => {
+                if FRAME.load(Ordering::Acquire) == 0 && !crate::popwatch::on()
+                    && std::env::var_os("VICTORY_RECORD").is_none()
+                    && std::env::var_os("VICTORY_AB").is_none()
+                {
+                    measure::begin(id, next);
+                    continue;
+                }
+                ok = false;
+                failure = "capture or automated A/B is enabled";
+            }
             Command::Ambient(level) => AMBIENT.store(level.map_or(u32::MAX, f32::to_bits), Ordering::Relaxed),
             Command::Texture(ms) => TEXTURE.store(ms.unwrap_or(0), Ordering::Relaxed),
             Command::Watch(seconds) => WATCH_UNTIL.store(
@@ -222,14 +256,15 @@ pub(crate) fn boundary(next: u64) {
                 Ordering::Relaxed,
             ),
             Command::Reset => {
+                measure::cancel(next - 1);
                 AMBIENT.store(u32::MAX, Ordering::Relaxed);
                 TEXTURE.store(0, Ordering::Relaxed);
                 WATCH_UNTIL.store(0, Ordering::Relaxed);
             }
             Command::Status => {}
         }
-        let message = if ok { status() } else { "capture already pending".into() };
-        let _ = control.replies.send(Reply { id, frame: next - 1, ok, message });
+        let message = if ok { status() } else { failure.into() };
+        let _ = control.replies.send(Reply { id, frame: next - 1, ok, message, report: None });
     }
 }
 
@@ -244,7 +279,7 @@ pub(crate) fn finish(frame: u64) {
     FRAME.store(0, Ordering::Release);
     if let Some(Some(control)) = CONTROL.get() {
         let message = if ok { "PNG saved" } else { "presented PNG unavailable" }.into();
-        let _ = control.replies.send(Reply { id, frame, ok, message });
+        let _ = control.replies.send(Reply { id, frame, ok, message, report: None });
     }
 }
 
@@ -258,6 +293,7 @@ mod tests {
         assert_eq!(parse("ambient 0.4"), Ok(Command::Ambient(Some(0.4))));
         assert_eq!(parse("texture-ms default"), Ok(Command::Texture(None)));
         assert_eq!(parse("watch 8"), Ok(Command::Watch(Some(8))));
+        assert_eq!(parse("measure"), Ok(Command::Measure));
         for invalid in ["targets format-0", "ambient NaN", "texture-ms 251", "capture extra", "watch 31"] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
