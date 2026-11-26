@@ -5591,8 +5591,94 @@ fn concurrent_exact_copies() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_EXACT_CONCURRENT"))
 }
-/// Since the last frame line: askings for such copies, and copies made.
-static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn recycle_exact_buffers() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_EXACT_RECYCLE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EXACT_RECYCLE"))
+}
+
+type ExactBacking = (ID3D12Resource, usize);
+
+#[derive(Default)]
+struct ExactBufferPool {
+    /// Charged for both completed buffers and those awaiting retirement.
+    bytes: u64,
+    ready: BTreeMap<u64, Vec<ExactBacking>>,
+}
+
+impl ExactBufferPool {
+    fn reserve(&mut self, size: u64) -> bool {
+        const LIMIT: u64 = 64 << 20;
+        let reserved = size.next_multiple_of(64 << 10);
+        if self.bytes + reserved > LIMIT {
+            return false;
+        }
+        self.bytes += reserved;
+        true
+    }
+}
+
+static EXACT_BUFFERS: std::sync::LazyLock<Mutex<ExactBufferPool>> =
+    std::sync::LazyLock::new(|| Mutex::new(ExactBufferPool::default()));
+
+/// Reaches the free list only through the submission retirement queue.
+struct ReturnExactBuffers(Vec<(u64, ExactBacking)>);
+
+impl Drop for ReturnExactBuffers {
+    fn drop(&mut self) {
+        let mut pool = EXACT_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        for (size, backing) in self.0.drain(..) {
+            pool.ready.entry(size).or_default().push(backing);
+        }
+    }
+}
+
+fn retire_exact_buffers(retired: Vec<Arc<ExactCopy>>) {
+    const MOST: u64 = 256 << 10;
+    let candidates: Vec<_> = retired
+        .into_iter()
+        .filter_map(|copy| {
+            let shadow = Arc::try_unwrap(copy).ok()?.into_inner().unwrap_or_else(|e| e.into_inner())?;
+            let shadow = Arc::try_unwrap(shadow).ok()?;
+            let size = shadow.len.next_multiple_of(256);
+            (size <= MOST && crate::host::references(&shadow.buffer) == 1)
+                .then(|| (size, (shadow.buffer.clone(), shadow.data as usize)))
+        })
+        .collect();
+    let (keep, drop_now): (Vec<_>, Vec<_>) = {
+        let mut pool = EXACT_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        candidates.into_iter().partition(|(size, _)| pool.reserve(*size))
+    };
+    if !keep.is_empty() {
+        crate::host::retire(ReturnExactBuffers(keep));
+    }
+    drop(drop_now);
+}
+
+fn take_exact_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let (buffer, data) = {
+        let mut pool = EXACT_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = pool.ready.get_mut(&size)?;
+        let entry = ready.pop()?;
+        if ready.is_empty() {
+            pool.ready.remove(&size);
+        }
+        pool.bytes -= size.next_multiple_of(64 << 10);
+        entry
+    };
+    let data = data as *mut u8;
+    // SAFETY: retirement has finished and the ready entry is ours alone.
+    // Match a new buffer's zeroed contents until title bytes are copied in.
+    unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+    Some((buffer, data))
+}
+
+/// Since the last frame line: requests, new host copies, pooled backings used.
+static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -5672,7 +5758,11 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     };
     if !retired.is_empty() {
         timing.next("exact buffer retired copies");
-        drop(retired);
+        if recycle_exact_buffers() {
+            retire_exact_buffers(retired);
+        } else {
+            drop(retired);
+        }
     }
     timing.next("exact buffer range lock");
     let mut result = copy.lock().unwrap_or_else(|e| e.into_inner());
@@ -5682,7 +5772,13 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     }
 
     timing.next("exact buffer allocation and mapping");
-    let (buffer, data) = host()?.shared_buffer(allocation)?;
+    let recycled = if recycle_exact_buffers() { take_exact_buffer(allocation) } else { None };
+    let (buffer, data) = if let Some(backing) = recycled {
+        EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+        backing
+    } else {
+        host()?.shared_buffer(allocation)?
+    };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5700,16 +5796,17 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, made, reused] = EXACT_STATS.each_ref().map(|counter| counter.swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
     let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).copies.len();
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame ({:.1} reused a backing), {kept} kept",
         asked as f64 / frames,
-        made as f64 / frames
+        made as f64 / frames,
+        reused as f64 / frames
     );
 }
 
@@ -5742,6 +5839,27 @@ mod window_tests {
             let first = copies.next().unwrap();
             assert!(copies.all(|copy| std::sync::Arc::ptr_eq(&first, &copy)));
         });
+    }
+
+    #[test]
+    fn exact_pool_waits_for_retirement_and_zeros_the_reused_backing() {
+        let Some(host) = super::host() else { return };
+        const SIZE: u64 = 0xD800;
+        let (buffer, data) = host.shared_buffer(SIZE).expect("mapped buffer");
+        // SAFETY: this buffer has not been submitted or shared.
+        unsafe { std::ptr::write_bytes(data, 0xEF, SIZE as usize) };
+        {
+            let mut pool = super::EXACT_BUFFERS.lock().unwrap();
+            assert!(pool.reserve(SIZE));
+        }
+        // The real submission queue drops this object after retirement.
+        let pending = super::ReturnExactBuffers(vec![(SIZE, (buffer, data as usize))]);
+        assert!(super::take_exact_buffer(SIZE).is_none());
+        drop(pending);
+        let (_buffer, reused) = super::take_exact_buffer(SIZE).expect("retired backing");
+        assert_eq!(reused, data);
+        // SAFETY: this thread exclusively owns the returned mapping.
+        assert!(unsafe { std::slice::from_raw_parts(reused, SIZE as usize) }.iter().all(|&byte| byte == 0));
     }
 
     #[test]
