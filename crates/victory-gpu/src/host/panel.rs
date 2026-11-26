@@ -46,7 +46,7 @@ fn shown() -> &'static AtomicBool {
 }
 
 /// F3 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
+pub(super) fn pressed() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
     // SAFETY: a plain query.
     let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;

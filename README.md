@@ -53,6 +53,36 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
+### Live renderer diagnostics
+
+With the diagnostics build, pass `-DiagnosticsOverlay` for the four-part panel.
+It shows the last 120 presents across the top, frame costs in two rows below,
+and timing and resource counters at the sides. F3 shows or hides the panel.
+
+Pass `-LiveDirectory <directory>` to enable the local PowerShell bridge. Use a
+fresh directory for each run. Send commands from another PowerShell window.
+
+```powershell
+.\scripts\render-control.ps1 $live status
+.\scripts\render-control.ps1 $live capture
+.\scripts\render-control.ps1 $live targets format-27
+.\scripts\render-control.ps1 $live watch 8
+.\scripts\render-control.ps1 $live reset
+```
+
+`capture` saves the presented image and recorded operations from one frame.
+`targets` also saves up to eight intermediate targets and a TSV inventory,
+optionally limiting the images to a DXGI format. `watch` runs the fork's frame-to-frame image comparison for 1–30
+seconds and saves neighbouring images around abrupt changes. Use a stationary
+camera and keep the object in view. These captures incur readback and should be
+kept outside FPS measurements.
+
+`ambient` takes a value from 0 to 1 or `default`. `texture-ms` takes a value
+from 1 to 250 or `default` and changes the regular texture staging time budget.
+`reset` restores launch settings and stops a watch started from the bridge.
+
+### Shader and pipeline warm-up
+
 Before the first run, ahead of time (both can be stopped and go on later):
 
 ```powershell

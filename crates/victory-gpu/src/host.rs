@@ -3628,6 +3628,8 @@ mod card_steps;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
+#[cfg(feature = "diagnostics")]
+mod overlay;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -8491,6 +8493,8 @@ struct Meter {
     frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
+    #[cfg(feature = "diagnostics")]
+    overlay: Option<overlay::Overlay>,
     drawn: u64,
     logged: std::time::Instant,
     /// The caption the window had, once read.
@@ -8498,13 +8502,15 @@ struct Meter {
 }
 
 impl Meter {
-    fn new() -> Self {
+    fn new(_hwnd: HWND) -> Self {
         let now = std::time::Instant::now();
         Meter {
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
+            #[cfg(feature = "diagnostics")]
+            overlay: overlay::Overlay::start(_hwnd),
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
@@ -8562,6 +8568,48 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
+        #[cfg(feature = "diagnostics")]
+        if let Some(overlay) = &mut self.overlay {
+            let idle = CARD_CLOCK_US[0].load(Ordering::Relaxed) as f64 / 1e3 / frames;
+            let behind = CARD_CLOCK_US[1].load(Ordering::Relaxed) as f64 / 1e3 / frames;
+            let busy = 100.0 * (1.0 - idle / ms.max(0.001)).clamp(0.0, 1.0);
+            let [budget, used, _, shared] = host().and_then(Host::video_memory).unwrap_or_default();
+            let (_, private) = crate::copystat::process_memory();
+            let gib = |bytes| bytes as f64 / (1u64 << 30) as f64;
+            let (hits, misses) = crate::shader_cache::counts();
+            let [_, due, away, partial, oldest] =
+                crate::draw::HEAP_TEXTURES_QUEUE.each_ref().map(|n| n.load(Ordering::Relaxed));
+            overlay.details(
+                overlay::RendererSample {
+                    prepare_ms: cpu,
+                    texture_ms,
+                    gpu_wait_ms: gpu,
+                    readback_ms: back_ms,
+                    gpu_queue_percent: busy,
+                    pipelines: crate::pipeline::making(),
+                    textures: due,
+                },
+                overlay::Details {
+                    bottom: [
+                        [format!("{fps:.1} FPS   {ms:.1} ms/frame   ({frames:.0} samples)"),
+                         format!("CPU prep {cpu:.1} ms"), format!("GPU wait {gpu:.1} ms"),
+                         format!("Readback {back_ms:.1} ms / {back_mb:.1} MB")],
+                        [format!("Buffer copies {copy_ms:.1} ms / {copy_mb:.1} MB"),
+                         format!("Textures {texture_ms:.1} ms / {texture_mb:.1} MB"),
+                         format!("Draws {draws:.0}   Indirect {indirect:.0}"),
+                         format!("Dropped (PSO) {dropped:.1}")],
+                    ],
+                    left: [format!("Queue idle {idle:.1} ms · submit busy {behind:.1}"),
+                           format!("Texture mips partial {partial}"),
+                           format!("Oldest due texture {oldest} frames")],
+                    right: [format!("VRAM {:.2} / {:.2} GiB", gib(used), gib(budget)),
+                            format!("Shared GPU {:.2} GiB", gib(shared)),
+                            format!("Private RAM {:.2} GiB", gib(private)),
+                            format!("Shader cache {hits} hits / {misses} misses"),
+                            format!("Unmapped textures {away}")],
+                },
+            );
+        }
         card_clock_line(frames, ms);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
@@ -8897,7 +8945,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let watched = crate::popwatch::take(&self.device, list, texture);
             #[cfg(feature = "diagnostics")]
-            p.panel.draw(self, copy, &back, (width, height), format);
+            if p.meter.overlay.is_none() {
+                p.panel.draw(self, copy, &back, (width, height), format);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             list.ResourceBarrier(&[
@@ -8933,10 +8983,16 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            #[cfg(feature = "diagnostics")]
+            let began = std::time::Instant::now();
+            let _status = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
-            p.panel.frame(p.meter.line_due());
+            if let Some(overlay) = &mut p.meter.overlay {
+                overlay.frame(frame, crate::frame::current(), _status.0, began.elapsed().as_secs_f64() * 1000.0);
+            } else {
+                p.panel.frame(p.meter.line_due());
+            }
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -8988,7 +9044,7 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 hwnd,
-                meter: Meter::new(),
+                meter: Meter::new(hwnd),
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })
