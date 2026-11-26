@@ -4278,8 +4278,20 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            // Older copy-backed descriptors may still share the heap with
+            // direct descriptors. Refresh their copy before leaving the
+            // source in the shader-readable state.
+            let cast = crate::resource::read_cast(*resource as This);
+            let direct_only = cast.is_some_and(|(_, needs_copy)| !needs_copy);
+            let aliased = direct_only
+                || cast.map(|(source, _)| source)
+                    .or_else(|| crate::resource::alias_of(*resource as This))
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            if let Some((source, _)) = cast {
+                crate::list::ensure_state(list, source, SHADER_RESOURCE);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::AliasCast, 1);
+            }
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0

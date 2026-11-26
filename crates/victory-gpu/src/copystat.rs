@@ -139,6 +139,8 @@ pub(crate) enum C {
     IndirectWindowRecords,
     IndirectWindowExecutions,
     IndirectOtherExecutions,
+    AliasCast,
+    AliasCopies,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1439,6 +1441,11 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectWindowRecords as usize],
         c[C::IndirectWindowExecutions as usize],
         c[C::IndirectOtherExecutions as usize],
+    );
+    tracing::info!(
+        "  placed R9G9B9E5 views per frame: {:.1} direct reads, {:.1} alias copies",
+        c[C::AliasCast as usize],
+        c[C::AliasCopies as usize],
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
