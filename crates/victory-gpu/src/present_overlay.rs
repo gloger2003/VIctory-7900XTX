@@ -196,15 +196,21 @@ fn premultiplied_interface_blends_at_the_scene_resolution() {
         resource.unwrap()
     };
     let (back, plane) = (texture(2), texture(4));
-    let (back_view, plane_view) = (host.rtv(Some(&back), None), host.rtv(Some(&plane), None));
     let list = host.new_list().unwrap();
     let pass = Pass::new(&host.device, FORMAT).unwrap();
     let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    // SAFETY: the list is open, views refer to the live textures, and barriers match their states.
+    host.output_views(|views| {
+        let back_view = views.rtv(Some(&back), None);
+        let plane_view = views.rtv(Some(&plane), None);
+        // SAFETY: the list is open and both render targets are live and in their clear state.
+        unsafe {
+            list.list.ClearRenderTargetView(back_view, &[0.0, 0.0, 1.0, 1.0], None);
+            list.list.ClearRenderTargetView(plane_view, &[0.5, 0.0, 0.0, 0.5], None);
+        }
+    });
+    // SAFETY: the list is open and the barriers match the live textures' states.
     let (buffer, _) = unsafe {
-        list.list.ClearRenderTargetView(back_view, &[0.0, 0.0, 1.0, 1.0], None);
-        list.list.ClearRenderTargetView(plane_view, &[0.5, 0.0, 0.0, 0.5], None);
         list.list.ResourceBarrier(&[crate::host::transition(&plane, target, read)]);
         pass.draw(&host.device, &list.list, &back, &plane, FORMAT, (2, 2));
         list.list.ResourceBarrier(&[crate::host::transition(&back, target, copy)]);
