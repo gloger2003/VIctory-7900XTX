@@ -1572,18 +1572,18 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
-            // Barriers order the lanes' LDS accesses; the console's
-            // allocation request needs them too, but the host does not. One
-            // lane sends that request, and what it dominates (the path for
-            // counts out of range) runs in that lane alone, so its barrier
-            // would hang the host.
+            // Keep the LDS ordering when every lane reaches the allocation.
+            // An allocation on a per-lane path can dominate barriers that
+            // the other lanes will never reach on the host.
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut index = vec![usize::MAX; p.blocks.len()];
             for (n, &b) in order.iter().enumerate() {
                 index[b] = n;
             }
             let idom = crate::ir::idoms(&p.blocks, &order, &index);
+            let all = all_lane_blocks(x.st);
             let alloc: Vec<usize> = (0..p.blocks.len())
+                .filter(|&b| all.as_ref().is_none_or(|all| !all[b]))
                 .filter(|&b| {
                     p.blocks[b].insts.iter().any(|i| {
                         i.name() == "s_sendmsg"
@@ -12717,6 +12717,47 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn all_lane_mesh_allocation_keeps_the_lds_barrier() {
+        let words = [0xBF90_0009u32, 0xBF8A_0000, S_ENDPGM];
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![],
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 32,
+                max_primitives: 32,
+                topology: 2,
+                lds_bytes: 16,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        assert_eq!(p.blocks[0].insts[0].name(), "s_sendmsg");
+        assert_eq!(p.blocks[0].insts[1].name(), "s_barrier");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let bad = Default::default();
+        assert!(!super::Lower::new(&parts, &bad).no_barrier.contains(&0));
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {
