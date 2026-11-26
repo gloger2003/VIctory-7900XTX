@@ -17,6 +17,8 @@ const MARGIN: i32 = 8;
 const BOTTOM_HEIGHT: i32 = 50;
 const SIDE_WIDTH: i32 = 224;
 const SIDE_HEIGHT: i32 = 126;
+const CLASSIC_WIDTH: i32 = 720;
+const CLASSIC_HEIGHT: i32 = 546;
 const HISTORY: usize = 120;
 const WORK_HISTORY: usize = 60;
 const CLASS: PCWSTR = w!("VictoryDiagnostics");
@@ -52,10 +54,12 @@ enum Panel {
     Metrics,
     Timing,
     Resources,
+    Classic,
 }
 
 impl Panel {
-    const ALL: [Self; 4] = [Self::Graphs, Self::Metrics, Self::Timing, Self::Resources];
+    const SPLIT: [Self; 4] = [Self::Graphs, Self::Metrics, Self::Timing, Self::Resources];
+    const ALL: [Self; 5] = [Self::Graphs, Self::Metrics, Self::Timing, Self::Resources, Self::Classic];
 }
 
 #[derive(Clone, Default)]
@@ -148,9 +152,14 @@ fn core_load(previous: u64, current: u64, elapsed: Duration, logical_cpus: usize
 
 impl Overlay {
     pub(super) fn start(parent: HWND) -> Option<Self> {
-        if !std::env::var_os("VICTORY_OVERLAY").is_some_and(|value| value == "1") {
+        let setting = std::env::var_os("VICTORY_OVERLAY")?;
+        let panels: &[Panel] = if setting == "1" || setting == "classic" {
+            &[Panel::Classic]
+        } else if setting == "split" {
+            &Panel::SPLIT
+        } else {
             return None;
-        }
+        };
         let data = Arc::new(Mutex::new(Snapshot::default()));
         let thread_data = data.clone();
         let view = Arc::new(ViewState { alive: AtomicBool::new(true), visible: AtomicBool::new(true) });
@@ -161,7 +170,7 @@ impl Overlay {
             .spawn(move || {
                 DATA.with(|data| data.replace(Some(thread_data)));
                 VIEW.with(|view| view.replace(Some(thread_view)));
-                match make_windows(HWND(parent as *mut _)) {
+                match make_windows(HWND(parent as *mut _), panels) {
                     Ok(()) => super::pump(),
                     Err(error) => tracing::warn!(%error, "could not open the diagnostics overlay"),
                 }
@@ -175,9 +184,22 @@ impl Overlay {
         })
     }
 
+    pub(super) fn is_visible(&self) -> bool {
+        self.view.visible.load(Ordering::Relaxed)
+    }
+
     pub(super) fn frame(&mut self, frame: u64, token: u64, status: i32, dxgi_ms: f64) {
         if super::panel::pressed() {
-            self.view.visible.fetch_xor(true, Ordering::Relaxed);
+            let was_visible = self.view.visible.fetch_xor(true, Ordering::Relaxed);
+            if was_visible {
+                let mut data = self.data.lock().unwrap_or_else(|error| error.into_inner());
+                data.last_present = None;
+                return;
+            }
+            self.previous_cpu = CpuTimes::sample();
+        }
+        if !self.is_visible() {
+            return;
         }
         let now = Instant::now();
         let mut data = self.data.lock().unwrap_or_else(|error| error.into_inner());
@@ -274,7 +296,7 @@ fn panel_layout(width: i32, height: i32) -> [Option<RECT>; 4] {
     ]
 }
 
-fn make_windows(parent: HWND) -> windows::core::Result<()> {
+fn make_windows(parent: HWND, panels: &[Panel]) -> windows::core::Result<()> {
     // SAFETY: a private window class and a live presenter window as the owner.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -288,8 +310,8 @@ fn make_windows(parent: HWND) -> windows::core::Result<()> {
         RegisterClassExW(&class);
         // A flip-model swap chain can cover a GDI child. An owned popup is
         // composited separately while following the game's window.
-        let mut created = Vec::with_capacity(Panel::ALL.len());
-        for panel in Panel::ALL {
+        let mut created = Vec::with_capacity(panels.len());
+        for &panel in panels {
             match CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 CLASS,
@@ -330,18 +352,27 @@ fn refresh_windows(owner: HWND) {
         let mut origin = POINT::default();
         let mut client = RECT::default();
         let visible = VIEW.with(|view| view.borrow().as_ref().is_some_and(|v| v.visible.load(Ordering::Relaxed)));
-        let layout = if visible
+        let has_client = visible
             && !IsIconic(owner).as_bool()
             && IsWindowVisible(owner).as_bool()
             && GetClientRect(owner, &mut client).is_ok()
-            && ClientToScreen(owner, &mut origin).as_bool()
-        {
-            panel_layout(client.right, client.bottom)
-        } else {
-            [None; 4]
-        };
+            && ClientToScreen(owner, &mut origin).as_bool();
+        let split = panel_layout(client.right, client.bottom);
+        let classic = (client.right >= 320 && client.bottom >= 240).then_some(RECT {
+            left: MARGIN,
+            top: MARGIN,
+            right: (client.right - MARGIN).min(MARGIN + CLASSIC_WIDTH),
+            bottom: (client.bottom - MARGIN).min(MARGIN + CLASSIC_HEIGHT),
+        });
         WINDOWS.with(|windows| {
-            for (&(_, hwnd), area) in windows.borrow().iter().zip(layout) {
+            for &(panel, hwnd) in windows.borrow().iter() {
+                let area = if !has_client {
+                    None
+                } else if panel == Panel::Classic {
+                    classic
+                } else {
+                    split[panel as usize]
+                };
                 let visible = IsWindowVisible(hwnd).as_bool();
                 if let Some(area) = area {
                     let mut current = RECT::default();
@@ -416,7 +447,7 @@ extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
-                if panel == Panel::Graphs {
+                if matches!(panel, Panel::Graphs | Panel::Classic) {
                     let _ = KillTimer(Some(hwnd), 1);
                     PostQuitMessage(0);
                 }
@@ -733,13 +764,28 @@ fn paint_panel(dc: HDC, panel: Panel, width: i32, height: i32) {
     let muted = color(163, 181, 204);
     // SAFETY: the paint DC is live and its original font is restored after painting.
     let previous = unsafe {
-        let brush = CreateSolidBrush(color(16, 23, 35));
+        let background = if panel == Panel::Classic { color(0, 0, 0) } else { color(16, 23, 35) };
+        let brush = CreateSolidBrush(background);
         fill(dc, 0, 0, width, height, brush);
         let _ = DeleteObject(brush.into());
         SetBkMode(dc, TRANSPARENT);
         SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT))
     };
     match panel {
+        Panel::Classic => {
+            paint_graphs(dc, width, 278, &data, ink, muted);
+            for (i, values) in data.details.bottom.iter().flat_map(|values| values.chunks_exact(2)).enumerate() {
+                let top = 284 + i as i32 * 20;
+                row(dc, RECT { left: 8, top, right: width - 4, bottom: top + 20 },
+                    values.iter().map(|value| (value, ink)), 2);
+            }
+            let timing = data.identity.iter().chain(&data.details.left);
+            for (i, (left, right)) in timing.zip(&data.details.right).enumerate() {
+                let top = 372 + i as i32 * 20;
+                row(dc, RECT { left: 8, top, right: width - 4, bottom: top + 20 },
+                    [(left, muted), (right, ink)], 2);
+            }
+        }
         Panel::Graphs => paint_graphs(dc, width, height, &data, ink, muted),
         Panel::Metrics => {
             for (i, values) in data.details.bottom.iter().enumerate() {
@@ -862,13 +908,15 @@ mod tests {
         unsafe {
             let dc = CreateCompatibleDC(None);
             assert!(!dc.is_invalid());
-            let bitmap = CreateBitmap(1280, 126, 1, 32, None);
+            let bitmap = CreateBitmap(1280, CLASSIC_HEIGHT, 1, 32, None);
             assert!(!bitmap.is_invalid());
             let old = SelectObject(dc, bitmap.into());
-            for panel in Panel::ALL {
+            for panel in Panel::SPLIT {
                 paint_buffered(dc, panel, 1280, 106);
                 assert_eq!(GetPixel(dc, 0, 0), color(16, 23, 35));
             }
+            paint_buffered(dc, Panel::Classic, CLASSIC_WIDTH, CLASSIC_HEIGHT);
+            assert_eq!(GetPixel(dc, 0, 0), color(0, 0, 0));
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(dc);

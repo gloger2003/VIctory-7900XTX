@@ -8589,7 +8589,7 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         #[cfg(feature = "diagnostics")]
-        if let Some(overlay) = &mut self.overlay {
+        if let Some(overlay) = self.overlay.as_mut().filter(|overlay| overlay.is_visible()) {
             let idle = CARD_CLOCK_US[0].load(Ordering::Relaxed) as f64 / 1e3 / frames;
             let behind = CARD_CLOCK_US[1].load(Ordering::Relaxed) as f64 / 1e3 / frames;
             let busy = 100.0 * (1.0 - idle / ms.max(0.001)).clamp(0.0, 1.0);

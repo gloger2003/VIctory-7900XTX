@@ -46,7 +46,7 @@ tools, and your own dump of the title.
 git clone https://github.com/avatarmanz/VIctory-7900XTX
 cd VIctory-7900XTX
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
-cargo build --locked --profile diag -p victory --features diagnostics
+cargo build --locked --release -p victory --no-default-features
 scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
@@ -55,9 +55,13 @@ something is wrong. `-RayTracing` turns the title's ray-traced indirect light on
 
 ### Live renderer diagnostics
 
-With the diagnostics build, pass `-DiagnosticsOverlay` for the four-part panel.
-It shows the last 120 presents across the top, frame costs in two rows below,
-and timing and resource counters at the sides. F3 shows or hides the panel.
+Normal launches use the release executable. To use the panel or bridge, first
+build `cargo build --locked --profile diag -p victory --features diagnostics`.
+Pass `-DiagnosticsOverlay` for the single black
+panel in the top-left corner. It shows the last 120 presents, frame costs,
+and resource counters. To use the four edge panels, pass
+`-DiagnosticsOverlay -More @{VICTORY_OVERLAY='split'}`. F3 hides the panel and
+pauses its sampling.
 
 Pass `-LiveDirectory <directory>` to enable the local PowerShell bridge. Use a
 fresh directory for each run. Send commands from another PowerShell window.
@@ -67,25 +71,25 @@ fresh directory for each run. Send commands from another PowerShell window.
 .\scripts\render-control.ps1 $live capture
 .\scripts\render-control.ps1 $live targets format-27
 .\scripts\render-control.ps1 $live watch 8
+.\scripts\render-control.ps1 $live measure -TimeoutSeconds 300
 .\scripts\render-control.ps1 $live reset
 ```
 
 `capture` saves the presented image and recorded operations from one frame.
-.\scripts\render-control.ps1 $live measure -TimeoutSeconds 300
 `targets` also saves up to eight intermediate targets and a TSV inventory,
 optionally limiting the images to a DXGI format. `watch` runs the fork's frame-to-frame image comparison for 1–30
 seconds and saves neighbouring images around abrupt changes. Use a stationary
 camera and keep the object in view. These captures incur readback and should be
 kept outside FPS measurements.
 
-`ambient` takes a value from 0 to 1 or `default`. `texture-ms` takes a value
-from 1 to 250 or `default` and changes the regular texture staging time budget.
-`reset` restores launch settings and stops a watch started from the bridge.
-
 Run `measure` in the game scene after warming up. It returns summary statistics
 and a TSV with 120 intervals between consecutive successful DXGI presents,
 plus draw, copy, readback and queue-idle deltas. The measurement stops if a
 capture overlaps or DXGI rejects a present. `reset` cancels an active window.
+
+`ambient` takes a value from 0 to 1 or `default`. `texture-ms` takes a value
+from 1 to 250 or `default` and changes the regular texture staging time budget.
+`reset` restores launch settings and stops a watch started from the bridge.
 
 ### Shader and pipeline warm-up
 
