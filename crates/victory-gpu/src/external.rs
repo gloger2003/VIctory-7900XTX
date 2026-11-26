@@ -8,6 +8,8 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use crate::object::Object;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static RECORD_IMMEDIATELY: AtomicBool = AtomicBool::new(false);
@@ -20,6 +22,70 @@ pub fn require_immediate_recording() {
 
 pub(crate) fn requires_immediate_recording() -> bool {
     RECORD_IMMEDIATELY.load(Ordering::Relaxed)
+}
+
+#[derive(Default)]
+struct FsrStatus {
+    providers: BTreeMap<usize, String>,
+    active: Option<(usize, [u32; 2], [u32; 2])>,
+}
+
+static FSR: Mutex<FsrStatus> = Mutex::new(FsrStatus {
+    providers: BTreeMap::new(),
+    active: None,
+});
+
+impl FsrStatus {
+    fn remove(&mut self, context: usize) {
+        self.providers.remove(&context);
+        if self.active.is_some_and(|(id, _, _)| id == context) {
+            self.active = None;
+        }
+    }
+
+    fn caption(&self) -> Option<String> {
+        let (context, [iw, ih], [ow, oh]) = self.active?;
+        let version = self.providers.get(&context)?;
+        Some(format!(" | FSR {version} {iw}×{ih} → {ow}×{oh}"))
+    }
+}
+
+/// Registers the provider selected by the SDK for a newly created context.
+pub fn register_fsr(context: usize, version: &str) {
+    FSR.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .providers
+        .insert(context, version.to_owned());
+}
+
+/// Reports an accepted upscale dispatch and its actual input and output dimensions.
+pub fn note_fsr_dispatch(context: usize, render: [u32; 2], output: [u32; 2]) {
+    FSR.lock().unwrap_or_else(|e| e.into_inner()).active = Some((context, render, output));
+}
+
+/// Removes a destroyed context and clears its caption if it was active.
+pub fn unregister_fsr(context: usize) {
+    FSR.lock().unwrap_or_else(|e| e.into_inner()).remove(context);
+}
+
+pub(crate) fn fsr_caption() -> Option<String> {
+    FSR.lock().unwrap_or_else(|e| e.into_inner()).caption()
+}
+
+#[cfg(test)]
+#[test]
+fn fsr_caption_follows_the_last_dispatched_context() {
+    let mut status = FsrStatus::default();
+    status.providers.insert(1, "4.1.2".into());
+    status.providers.insert(2, "3.1.6".into());
+    assert_eq!(status.caption(), None);
+    status.active = Some((1, [1920, 1080], [3840, 2160]));
+    assert_eq!(status.caption().as_deref(), Some(" | FSR 4.1.2 1920×1080 → 3840×2160"));
+    status.active = Some((2, [1280, 720], [1920, 1080]));
+    status.remove(1);
+    assert_eq!(status.caption().as_deref(), Some(" | FSR 3.1.6 1280×720 → 1920×1080"));
+    status.remove(2);
+    assert_eq!(status.caption(), None);
 }
 
 /// The host D3D12 device, created on first use; `None` without a host GPU.

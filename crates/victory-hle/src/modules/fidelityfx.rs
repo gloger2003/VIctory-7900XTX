@@ -93,7 +93,10 @@ struct DispatchUpscale {
     header: Header,
     list: *mut c_void,
     resources: [Resource; 7],
-    rest: [u32; 18],
+    jitter_and_motion: [u32; 4],
+    render_size: [u32; 2],
+    output_size: [u32; 2],
+    settings: [u32; 10],
 }
 
 const _: () = assert!(size_of::<CreateUpscale>() == 0x30);
@@ -337,6 +340,8 @@ extern "C" fn ffxCreateContext(
     // SAFETY: a NUL-terminated name the DLL keeps, if any.
     let name = (!version.name.is_null())
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
+    // SAFETY: the successful call initialized the context supplied by the title.
+    victory_gpu::external::register_fsr(unsafe { *context } as usize, name.as_deref().unwrap_or("?"));
     tracing::info!(
         provider = name.as_deref().unwrap_or("?"),
         id = format_args!("{:#x}", version.id),
@@ -349,9 +354,17 @@ extern "C" fn ffxCreateContext(
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
-    // SAFETY: the title passes its context.
-    HOST.get()
-        .map_or(NO_PROVIDER, |h| unsafe { (h.destroy)(context, memory) })
+    let Some(host) = HOST.get() else { return NO_PROVIDER };
+    if context.is_null() {
+        return PARAMETER;
+    }
+    // SAFETY: the title passes its context; keep its ID before the SDK clears it.
+    let id = unsafe { *context } as usize;
+    let result = unsafe { (host.destroy)(context, memory) };
+    if result == OK {
+        victory_gpu::external::unregister_fsr(id);
+    }
+    result
 }
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
@@ -387,7 +400,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
-    if desc.is_null() {
+    if context.is_null() || desc.is_null() {
         return PARAMETER;
     }
     // SAFETY: the title passes a description.
@@ -432,6 +445,16 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         unsafe { (host.dispatch)(context, &raw mut dispatch.header) }
     })
     .unwrap_or(PARAMETER);
+    if result == OK {
+        let output = if dispatch.output_size == [0, 0] {
+            let target = &dispatch.resources[6].description;
+            [target[2], target[3]]
+        } else {
+            dispatch.output_size
+        };
+        // SAFETY: the title passed the context for the successful SDK call.
+        victory_gpu::external::note_fsr_dispatch(unsafe { *context } as usize, dispatch.render_size, output);
+    }
     once!(info, result, formats = ?textures.iter().map(|t| {
         // SAFETY: a live texture.
         unsafe { t.GetDesc() }.Format.0
