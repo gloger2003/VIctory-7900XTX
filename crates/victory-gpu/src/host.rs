@@ -5404,10 +5404,7 @@ impl Host {
             return;
         }
         late_threads();
-        if let Some(cut) = {
-            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            card_steps::cut_for(&runs)
-        } {
+        if let Some(cut) = card_steps::cut_for(&lists, &order) {
             match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();

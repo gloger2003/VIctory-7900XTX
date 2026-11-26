@@ -462,18 +462,22 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
 /// that what reads or writes the bytes of a copy at its place in an earlier
 /// list ([`BEHIND_PLACED`]) is done on the card in front of a submission of
 /// its own, behind that copy.
-pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
-    if stage() == 0 || !relay_exact() || !placed_order() || runs.len() < 2 {
+pub(super) fn cut_for(lists: &[crate::list::Detached], order: &[usize]) -> Option<usize> {
+    if order.len() < 2 || stage() == 0 || !relay_exact() || !placed_order() {
         return None;
     }
     // (Most submissions have none.)
-    let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
-    if first + 1 == runs.len() {
+    let first = order.iter().position(|&i| lists[i].host().deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
+    if first + 1 == order.len() {
         return None;
     }
     let written = line().written.clone();
-    blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    if written.is_empty() {
+        return None;
+    }
+    let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+    blocked_by(&written, &runs, false)?;
+    let (does, steps) = does_of(&written, &runs);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
@@ -1035,6 +1039,41 @@ mod tests {
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+    }
+
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 VICTORY_PLACED_ORDER=1 and a process of its own"]
+    fn cut_follows_submission_order() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use crate::list::Detached;
+
+        assert!(relay_exact() && stage() == 2 && placed_order());
+        let host = host().expect("D3D12 host");
+        const BYTES: usize = 64 << 10;
+        // SAFETY: A new allocation for this process-local test.
+        let start = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(start, 0);
+        crate::shadow::register(0x1111, start as u64, BYTES as u64);
+        let dst = start + 256;
+        crate::shadow::find(dst as u64, 32).expect("host copy for the destination");
+        let placed = host.new_list().unwrap();
+        assert!(placed.place_copy(dst, start + 512, 32));
+        placed.close();
+
+        let reader = host.new_list().unwrap();
+        let (buffer, data) = reader.upload(host, 256).unwrap();
+        reader.defer_fill_buffer(&buffer, data, dst as *const u8, 32);
+        reader.close();
+        let lists = [reader, placed].map(|list| Detached::with_test_state(list, crate::draw::State::default()));
+
+        assert_eq!(cut_for(&lists, &[1, 0]), None);
+        // Stand in for a preceding flight whose writes overlap the read.
+        line().written.push((dst, dst + 32));
+        let dependent_behind = cut_for(&lists, &[1, 0]);
+        let dependent_ahead = cut_for(&lists, &[0, 1]);
+        line().written.clear();
+        assert_eq!(dependent_behind, Some(1));
+        assert_eq!(dependent_ahead, None);
     }
 
     /// Whatever the steps, done level by level (in a level every read
