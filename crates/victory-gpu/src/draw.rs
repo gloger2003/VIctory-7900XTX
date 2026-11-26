@@ -3911,6 +3911,8 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base));
+        #[cfg(feature = "diagnostics")]
+        let in_batch = batch.is_some();
         let (bounded, at) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
@@ -3955,6 +3957,12 @@ impl State {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
+                #[cfg(feature = "diagnostics")]
+                if windowed && records > 1 {
+                    use crate::copystat::{C, add};
+                    add(C::IndirectWindows, 1);
+                    add(C::IndirectWindowRecords, u64::from(records));
+                }
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 self.window = windowed.then(|| Window {
@@ -3969,6 +3977,17 @@ impl State {
                 (bounded, 0)
             }
         };
+        #[cfg(feature = "diagnostics")]
+        let indirect_path = {
+            use crate::copystat::C;
+            if in_batch {
+                C::IndirectBatchExecutions
+            } else if self.window.as_ref().is_some_and(|w| w.records > 1) {
+                C::IndirectWindowExecutions
+            } else {
+                C::IndirectOtherExecutions
+            }
+        };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -3979,6 +3998,8 @@ impl State {
             why("prepare failed");
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(indirect_path, 1);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)

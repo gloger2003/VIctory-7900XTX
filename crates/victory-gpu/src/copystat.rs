@@ -131,6 +131,14 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Indirect executions served by the batch path, and how much work the
+    /// separate window path records and uses.
+    IndirectBatches,
+    IndirectBatchExecutions,
+    IndirectWindows,
+    IndirectWindowRecords,
+    IndirectWindowExecutions,
+    IndirectOtherExecutions,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1422,6 +1430,15 @@ pub(crate) fn log(frames: f64) {
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         barrier_test()
+    );
+    tracing::info!(
+        "  indirect per frame: {:.0} batches served {:.0} executions; {:.0} windows bounded {:.0} records, {:.0} executions from windows; {:.0} other executions",
+        c[C::IndirectBatches as usize],
+        c[C::IndirectBatchExecutions as usize],
+        c[C::IndirectWindows as usize],
+        c[C::IndirectWindowRecords as usize],
+        c[C::IndirectWindowExecutions as usize],
+        c[C::IndirectOtherExecutions as usize],
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
