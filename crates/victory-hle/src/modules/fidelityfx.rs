@@ -457,7 +457,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         r.resource = texture.as_raw();
         textures.push(texture);
     }
-    let result = victory_gpu::external::record(list, |host_list| {
+    let result = victory_gpu::external::record_noted(list, "fsr upscale", |host_list| {
         dispatch.list = host_list.as_raw();
         // SAFETY: the PC dispatch on host objects; the context is the host's.
         unsafe { (host.dispatch)(context, &raw mut dispatch.header) }

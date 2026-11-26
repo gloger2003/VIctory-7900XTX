@@ -571,7 +571,11 @@ impl Presentation {
             camera_forward: [0.0, 0.0, 1.0],
         };
         self.armed = true;
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| "framegen prepare".to_owned());
         let code = g.context.dispatch(&mut prepare.header);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| "external work end".to_owned());
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: prepare failed");
             self.disable(chain);

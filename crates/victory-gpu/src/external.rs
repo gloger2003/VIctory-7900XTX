@@ -118,9 +118,22 @@ pub fn record<R>(
     list: *const Object,
     f: impl FnOnce(&ID3D12GraphicsCommandList) -> R,
 ) -> Option<R> {
+    record_noted(list, "external GPU work", f)
+}
+
+/// Records host work and gives its GPU timestamp interval a name.
+pub fn record_noted<R>(
+    list: *const Object,
+    _note: &'static str,
+    f: impl FnOnce(&ID3D12GraphicsCommandList) -> R,
+) -> Option<R> {
     let mut out = None;
     crate::list::with_state(list, |host, state| {
+        #[cfg(feature = "diagnostics")]
+        host.note_op(|| _note.to_owned());
         out = Some(f(&host.list));
+        #[cfg(feature = "diagnostics")]
+        host.note_op(|| "external work end".to_owned());
         state.host_state_lost();
     });
     out
