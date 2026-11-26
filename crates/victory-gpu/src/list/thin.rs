@@ -43,6 +43,9 @@ const CHUNK: usize = 1024;
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
 pub(crate) fn on() -> bool {
+    if crate::external::requires_immediate_recording() {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         wanted() && crate::host::host().is_some() && crate::queue::line_on() && {
@@ -54,6 +57,9 @@ pub(crate) fn on() -> bool {
 
 /// Whether it is asked for.
 pub(crate) fn wanted() -> bool {
+    if crate::external::requires_immediate_recording() {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1"))
 }

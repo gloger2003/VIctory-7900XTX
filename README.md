@@ -53,6 +53,12 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
+To enable AMD FSR on the Series X profile, pass `-FsrDirectory <signedbin>`
+with the `Kits/FidelityFX/signedbin` folder from [AMD FidelityFX SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0).
+At 4K output the default `-FsrScale 0.5` renders at 1920×1080. Use
+`-FsrScale 0.6666667` for 2560×1440. FSR is available in the release build and
+records each title command list immediately so the SDK runs in list order.
+
 ### Live renderer diagnostics
 
 Normal launches use the release executable. To use the panel or bridge, first

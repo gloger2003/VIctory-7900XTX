@@ -2,6 +2,7 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
+# -FsrDirectory AMD FidelityFX SDK's signedbin folder for Series X upscaling
 # -Build        target\release for play, target\diag for diagnostics
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -9,6 +10,8 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
+    [string]$FsrDirectory,
+    [ValidateRange(0.01, 0.99)][double]$FsrScale = 0.5,
     [ValidateSet('diag', 'release')][string]$Build,
     [hashtable]$More = @{},
     [string]$LiveDirectory,
@@ -30,6 +33,17 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+if ($FsrDirectory) {
+    $fsr = (Resolve-Path -LiteralPath $FsrDirectory -ErrorAction Stop).Path
+    foreach ($dll in 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll') {
+        if (-not (Test-Path -LiteralPath (Join-Path $fsr $dll) -PathType Leaf)) {
+            throw "Missing FidelityFX DLL: $dll in $fsr"
+        }
+    }
+    $settings.VICTORY_FIDELITYFX_DIR = $fsr
+    $settings.VICTORY_UPSCALER = '7'
+    $settings.VICTORY_FFX_SCALE = $FsrScale.ToString([Globalization.CultureInfo]::InvariantCulture)
+}
 if ($LiveDirectory) {
     $settings.VICTORY_LIVE_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LiveDirectory)
 }
