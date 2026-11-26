@@ -359,19 +359,21 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
+        let mut follow = |&(j, at): &(usize, u32)| {
             let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
+                return;
             };
             if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
                 level = at + 1;
             }
-        }
+        };
         if writes {
+            out.iter().for_each(&mut follow);
             copies.push(out.len());
+        } else {
+            for &k in &copies {
+                follow(&out[k]);
+            }
         }
         out.push((i, level));
     }
